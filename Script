@@ -1,0 +1,1061 @@
+-- Servicios necesarios
+local players = game:GetService("Players")
+local replicatedStorage = game:GetService("ReplicatedStorage")
+local workspace = game:GetService("Workspace")
+local runService = game:GetService("RunService")
+local coreGui = game:GetService("CoreGui")
+local guiService = game:GetService("GuiService")
+local userInputService = game:GetService("UserInputService")
+local virtualUser = game:GetService("VirtualUser")
+local teleportService = game:GetService("TeleportService")
+local httpService = game:GetService("HttpService")
+local lp = players.LocalPlayer
+
+-- Variables de reconexión, server hop y recovery
+local autoRejoinEnabled = false
+local antiRecoveryEnabled = true
+local rejoinInProgress = false
+local serverHopInProgress = false
+local lastSafeCFrame = nil
+
+-- Anti-AFK activado automáticamente desde el inicio
+pcall(function()
+	lp.Idled:Connect(function()
+		virtualUser:CaptureController()
+		virtualUser:ClickButton2(Vector2.new())
+	end)
+end)
+
+local function doRejoin()
+	if rejoinInProgress then return end
+	rejoinInProgress = true
+	pcall(function()
+		task.wait(2)
+		if #players:GetPlayers() <= 1 then
+			teleportService:Teleport(game.PlaceId, lp)
+		else
+			teleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, lp)
+		end
+	end)
+	task.wait(5)
+	rejoinInProgress = false
+end
+
+local function doServerHop()
+	if serverHopInProgress then return end
+	serverHopInProgress = true
+
+	pcall(function()
+		local cursor = ""
+		local foundServerId = nil
+
+		for _ = 1, 5 do
+			local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100"
+			if cursor ~= "" then
+				url = url .. "&cursor=" .. cursor
+			end
+
+			local raw = game:HttpGet(url)
+			local decoded = httpService:JSONDecode(raw)
+			if decoded and typeof(decoded.data) == "table" then
+				for _, srv in ipairs(decoded.data) do
+					if typeof(srv.id) == "string" and srv.id ~= game.JobId then
+						local playing = tonumber(srv.playing) or 0
+						local maxPlayers = tonumber(srv.maxPlayers) or 0
+						if maxPlayers > 0 and playing < maxPlayers then
+							foundServerId = srv.id
+							break
+						end
+					end
+				end
+				if foundServerId then break end
+				if decoded.nextPageCursor and decoded.nextPageCursor ~= "" then
+					cursor = decoded.nextPageCursor
+				else
+					break
+				end
+			else
+				break
+			end
+		end
+
+		if foundServerId then
+			teleportService:TeleportToPlaceInstance(game.PlaceId, foundServerId, lp)
+		else
+			teleportService:Teleport(game.PlaceId, lp)
+		end
+	end)
+
+	task.wait(5)
+	serverHopInProgress = false
+end
+
+-- Listener de desconexión / error (solo actúa si Auto-Rejoin está activado)
+pcall(function()
+	guiService.ErrorMessageChanged:Connect(function()
+		if not autoRejoinEnabled then return end
+		local errMsg = guiService:GetErrorMessage()
+		if errMsg and errMsg ~= "" then
+			doRejoin()
+		end
+	end)
+end)
+
+-- Cargar la librería de interfaz (Elerium Hub)
+local library = loadstring(game:HttpGet("https://gist.githubusercontent.com/vyuxaqx/e041d7f5912c4dd2f65fe2d4f63f1641/raw/b362068b6c3ec3862b7c31bfce073500b44b99ed/eleriumLibraryMod.luau", true))()
+local window = library:AddWindow("Boss & Utility Hub", {
+	main_color = Color3.fromRGB(50, 50, 50),
+	min_size = Vector2.new(450, 380),
+	can_resize = true
+})
+
+-- Apartados principales
+local bossTab = window:AddTab("Auto Boss")
+local repRebirthTab = window:AddTab("Fast Farm & Rebirth")
+local sessionTab = window:AddTab("Session / Server")
+
+-- Variables de control (todo desactivado al iniciar)
+local autoRebirthEnabled = false
+local fastRepEnabled = false
+local controlledSpeedEnabled = true
+local flyEnabled = false
+local flyConnection = nil
+local flyBodyVelocity = nil
+local flyBodyGyro = nil
+local flySpeed = 65
+
+-- Variables del Auto Boss único (10 studs normal, 300 studs por 3s al hacer Stomp)
+local autoBossEnabled = false
+local bossTpConnection = nil
+local activeBossTarget = nil
+local normalBossDistance = 10
+local stompDodgeDistance = 300
+local stompDodgeDuration = 3
+local dodgeEndClock = 0
+local lastTriggeredStompKey = nil
+local punchHitboxMultiplier = 4.5
+local expandedPunchParts = {}
+
+local rarityRankNames = {
+	[1] = "Common Boss",
+	[2] = "Rare Boss",
+	[3] = "Epic Boss",
+	[4] = "Legendary Boss",
+	[5] = "Mythic Boss",
+	[6] = "Rainbow Boss"
+}
+
+local petExclusionKeywords = {
+	"pet",
+	"pets",
+	"companion",
+	"familiar",
+	"minion",
+	"mount",
+	"buddy",
+	"portrait",
+	"viewport"
+}
+
+-- Etiquetas en Auto Boss (detector + contador de vida)
+local bossStatusLabel = bossTab:AddLabel("Boss: Waiting...")
+local bossHpLabel = bossTab:AddLabel("HP: -- / --")
+local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF")
+
+local lastBossStatus = ""
+local lastBossHp = ""
+local lastRepRebirthText = ""
+
+local function setLabelIfChanged(labelObj, cacheKey, newText)
+	if not labelObj then return end
+	if cacheKey == "bossStatus" then
+		if lastBossStatus ~= newText then
+			lastBossStatus = newText
+			labelObj.Text = newText
+		end
+	elseif cacheKey == "bossHp" then
+		if lastBossHp ~= newText then
+			lastBossHp = newText
+			labelObj.Text = newText
+		end
+	elseif cacheKey == "repRebirth" then
+		if lastRepRebirthText ~= newText then
+			lastRepRebirthText = newText
+			labelObj.Text = newText
+		end
+	end
+end
+
+local function updateRepRebirthStatus()
+	setLabelIfChanged(
+		repRebirthStatusLabel,
+		"repRebirth",
+		"Rebirth: " .. (autoRebirthEnabled and "ON" or "OFF")
+			.. " | Fast Rep: " .. (fastRepEnabled and "ON" or "OFF")
+	)
+end
+
+-- =====================================================================
+-- FUNCIÓN FLY (SOPORTE MÓVIL / JOYSTICK Y PC + POSTURA VERTICAL)
+-- =====================================================================
+local function getFlatLook(cframeObj)
+	local lookVec = cframeObj and cframeObj.LookVector or Vector3.new(0, 0, -1)
+	local horiz = Vector3.new(lookVec.X, 0, lookVec.Z)
+	if horiz.Magnitude < 0.001 then
+		return Vector3.new(0, 0, -1)
+	end
+	return horiz.Unit
+end
+
+local function uprightCharacter(hrp, hum)
+	if hrp then
+		local pos = hrp.Position
+		local flatLook = getFlatLook(hrp.CFrame)
+		hrp.CFrame = CFrame.lookAt(pos, pos + flatLook, Vector3.yAxis)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	if hum then
+		hum.PlatformStand = false
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+			hum:ChangeState(Enum.HumanoidStateType.Running)
+		end)
+	end
+end
+
+local function stopFlyPhysicsOnly()
+	if flyConnection then
+		flyConnection:Disconnect()
+		flyConnection = nil
+	end
+	if flyBodyVelocity then
+		flyBodyVelocity:Destroy()
+		flyBodyVelocity = nil
+	end
+	if flyBodyGyro then
+		flyBodyGyro:Destroy()
+		flyBodyGyro = nil
+	end
+end
+
+local function cleanupFlyInstances()
+	stopFlyPhysicsOnly()
+	local char = lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	uprightCharacter(hrp, hum)
+end
+
+local function setFlyState(enabled)
+	flyEnabled = enabled
+	stopFlyPhysicsOnly()
+
+	if not flyEnabled then
+		local char = lp.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		uprightCharacter(hrp, hum)
+		return
+	end
+
+	local char = lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hrp or not hum then
+		flyEnabled = false
+		return
+	end
+
+	pcall(function()
+		hum.PlatformStand = true
+		hum:ChangeState(Enum.HumanoidStateType.Physics)
+	end)
+
+	local bv = Instance.new("BodyVelocity")
+	bv.Name = "UtilityHubFlyVel"
+	bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+	bv.Velocity = Vector3.zero
+	bv.Parent = hrp
+	flyBodyVelocity = bv
+
+	local bg = Instance.new("BodyGyro")
+	bg.Name = "UtilityHubFlyGyro"
+	bg.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+	bg.P = 1e4
+	bg.D = 500
+	bg.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + getFlatLook(hrp.CFrame), Vector3.yAxis)
+	bg.Parent = hrp
+	flyBodyGyro = bg
+
+	flyConnection = runService.RenderStepped:Connect(function()
+		if not flyEnabled then return end
+		local currentChar = lp.Character
+		local currentHrp = currentChar and currentChar:FindFirstChild("HumanoidRootPart")
+		local currentHum = currentChar and currentChar:FindFirstChildOfClass("Humanoid")
+		local cam = workspace.CurrentCamera
+
+		if not currentHrp or not currentHum or not flyBodyVelocity or not flyBodyGyro then
+			return
+		end
+
+		pcall(function()
+			currentHum.PlatformStand = true
+		end)
+
+		local moveDir = currentHum.MoveDirection
+		local velocity = Vector3.zero
+		local flatLook = getFlatLook(cam and cam.CFrame or currentHrp.CFrame)
+
+		if moveDir.Magnitude > 0.01 then
+			if cam then
+				local rightVec = cam.CFrame.RightVector
+				local flatRight = Vector3.new(rightVec.X, 0, rightVec.Z)
+				if flatRight.Magnitude > 0.001 then
+					flatRight = flatRight.Unit
+				end
+
+				local forwardAmt = moveDir:Dot(flatLook)
+				local rightAmt = moveDir:Dot(flatRight)
+				local verticalAmt = 0
+
+				if not userInputService.TouchEnabled then
+					verticalAmt = cam.CFrame.LookVector.Y * forwardAmt
+				end
+
+				velocity = ((flatLook * forwardAmt) + (flatRight * rightAmt) + Vector3.new(0, verticalAmt, 0))
+				if velocity.Magnitude > 1 then
+					velocity = velocity.Unit
+				end
+				velocity = velocity * flySpeed
+			else
+				velocity = moveDir.Unit * flySpeed
+			end
+		end
+
+		if userInputService:IsKeyDown(Enum.KeyCode.Space) then
+			velocity += Vector3.new(0, flySpeed * 0.75, 0)
+		end
+		if userInputService:IsKeyDown(Enum.KeyCode.LeftShift) or userInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+			velocity -= Vector3.new(0, flySpeed * 0.75, 0)
+		end
+
+		flyBodyVelocity.Velocity = velocity
+		flyBodyGyro.CFrame = CFrame.lookAt(currentHrp.Position, currentHrp.Position + flatLook, Vector3.yAxis)
+	end)
+end
+
+-- =====================================================================
+-- DETECTOR Y COMBATE ÚNICO DE BOSS (BOSSARENA)
+-- =====================================================================
+local function isExcludedModel(model)
+	if not model then return true end
+	if players:GetPlayerFromCharacter(model) then return true end
+
+	local cur = model
+	while cur and cur ~= workspace do
+		if cur:IsA("ViewportFrame") or cur:IsA("WorldModel") then
+			return true
+		end
+		local lower = string.lower(cur.Name or "")
+		for i = 1, #petExclusionKeywords do
+			if string.find(lower, petExclusionKeywords[i], 1, true) then
+				return true
+			end
+		end
+		if cur:GetAttribute("Owner") or cur:GetAttribute("OwnerUserId") or cur:GetAttribute("PetOwner") or cur:FindFirstChild("Owner") then
+			return true
+		end
+		cur = cur.Parent
+	end
+
+	return false
+end
+
+local function getBossPart(model)
+	if not model then return nil end
+	local part = model:FindFirstChild("Boss")
+		or model:FindFirstChild("HumanoidRootPart")
+		or model:FindFirstChild("RootPart")
+		or model:FindFirstChild("Handle")
+	if part and part:IsA("BasePart") then return part end
+	if model.PrimaryPart then return model.PrimaryPart end
+	return model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function formatCompactStat(num)
+	if typeof(num) ~= "number" or num ~= num then
+		return "--"
+	end
+	local absNum = math.abs(num)
+	local sign = num < 0 and "-" or ""
+	if absNum >= 1e12 then
+		return string.format("%s%.2fT", sign, absNum / 1e12)
+	elseif absNum >= 1e9 then
+		return string.format("%s%.2fB", sign, absNum / 1e9)
+	elseif absNum >= 1e6 then
+		return string.format("%s%.2fM", sign, absNum / 1e6)
+	elseif absNum >= 1e3 then
+		return string.format("%s%.1fK", sign, absNum / 1e3)
+	end
+	return string.format("%s%d", sign, math.floor(absNum))
+end
+
+local function readBossHP(model)
+	if not model or not model.Parent then return nil, nil, "-- / --" end
+
+	local hpObj = model:FindFirstChild("Health")
+	local maxHpObj = model:FindFirstChild("MaxHealth")
+	local curHp = (hpObj and hpObj:IsA("ValueBase") and tonumber(hpObj.Value)) or tonumber(model:GetAttribute("Health"))
+	local maxHp = (maxHpObj and maxHpObj:IsA("ValueBase") and tonumber(maxHpObj.Value)) or tonumber(model:GetAttribute("MaxHealth"))
+
+	if curHp ~= nil then
+		curHp = math.max(0, curHp)
+		local maxVal = (maxHp and maxHp > 0) and maxHp or math.max(100, curHp)
+		return curHp, maxVal, formatCompactStat(curHp) .. " / " .. formatCompactStat(maxVal)
+	end
+
+	local hum = model:FindFirstChildWhichIsA("Humanoid")
+	if hum and hum.MaxHealth > 0 then
+		return math.max(0, hum.Health), hum.MaxHealth, formatCompactStat(hum.Health) .. " / " .. formatCompactStat(hum.MaxHealth)
+	end
+
+	return 100, 100, "Active"
+end
+
+local function getBossTitle(model)
+	if not model then return "Boss" end
+	local rarityIdx = tonumber(model:GetAttribute("BossRarityIndex"))
+	if rarityIdx and rarityRankNames[rarityIdx] then
+		return rarityRankNames[rarityIdx] .. " (" .. model.Name .. ")"
+	end
+	return model.Name
+end
+
+local function isBossModel(model)
+	if not model or not model:IsA("Model") or not model.Parent then return false end
+	if isExcludedModel(model) then return false end
+	if not getBossPart(model) then return false end
+
+	if model:GetAttribute("BossRarityIndex") ~= nil
+		or model:GetAttribute("Health") ~= nil
+		or model:GetAttribute("BossAttackKind") ~= nil
+		or model:FindFirstChild("Boss") ~= nil
+		or model:FindFirstChild("Health") ~= nil then
+		return true
+	end
+
+	return false
+end
+
+local function isBossAlive(model)
+	if not isBossModel(model) then return false end
+	if model:GetAttribute("BossEmerging") == true then return false end
+
+	local hum = model:FindFirstChildWhichIsA("Humanoid")
+	if hum and hum.Health <= 0 then return false end
+
+	local curHp = readBossHP(model)
+	if curHp ~= nil and curHp <= 0 then return false end
+
+	return true
+end
+
+local function findActiveBoss()
+	local arena = workspace:FindFirstChild("Events") and workspace.Events:FindFirstChild("BossArena")
+	if not arena then return nil end
+
+	for _, child in ipairs(arena:GetChildren()) do
+		if isBossAlive(child) then
+			return child
+		end
+	end
+
+	for _, desc in ipairs(arena:GetDescendants()) do
+		if desc:IsA("Model") and isBossAlive(desc) then
+			return desc
+		end
+	end
+
+	return nil
+end
+
+local function updateAndCheckStompDodge(model)
+	local now = os.clock()
+	if not model or not model.Parent then
+		return false
+	end
+
+	local attackKind = model:GetAttribute("BossAttackKind")
+	local isStomp = (typeof(attackKind) == "string" and string.lower(attackKind) == "stomp")
+	local seq = tostring(model:GetAttribute("BossAttackSequence") or "")
+	local impact = tostring(model:GetAttribute("BossAttackImpactTime") or "")
+	local stompKey = tostring(model) .. "|" .. seq .. "|" .. impact
+
+	if isStomp and stompKey ~= lastTriggeredStompKey then
+		lastTriggeredStompKey = stompKey
+		dodgeEndClock = now + stompDodgeDuration
+	end
+
+	return now < dodgeEndClock
+end
+
+local function positionForBossCombat(model)
+	local char = lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local part = getBossPart(model)
+	if not hrp or not part then return false end
+
+	local dodgingStomp = updateAndCheckStompDodge(model)
+	local targetPos
+
+	if dodgingStomp then
+		targetPos = (part.CFrame * CFrame.new(0, 8, stompDodgeDistance)).Position
+	else
+		targetPos = (part.CFrame * CFrame.new(0, 0, normalBossDistance)).Position
+	end
+
+	local flatLook = getFlatLook(part.CFrame)
+	hrp.CFrame = CFrame.lookAt(targetPos, targetPos + flatLook, Vector3.yAxis)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	if not flyEnabled and hum then
+		hum.PlatformStand = false
+	end
+	lastSafeCFrame = hrp.CFrame
+	return dodgingStomp
+end
+
+local function isPunchTool(tool)
+	return tool and tool:IsA("Tool") and string.find(string.lower(tool.Name), "punch", 1, true) ~= nil
+end
+
+local function expandPunchToolHitbox(tool)
+	if not isPunchTool(tool) then return end
+	pcall(function()
+		for _, desc in ipairs(tool:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				if not expandedPunchParts[desc] then
+					expandedPunchParts[desc] = {
+						Size = desc.Size,
+						Massless = desc.Massless
+					}
+				end
+				local orig = expandedPunchParts[desc]
+				desc.Size = orig.Size * punchHitboxMultiplier
+				desc.Massless = true
+			end
+		end
+	end)
+end
+
+local function restorePunchHitboxes()
+	for part, data in pairs(expandedPunchParts) do
+		pcall(function()
+			if part and part.Parent and data and data.Size then
+				part.Size = data.Size
+				part.Massless = data.Massless
+			end
+		end)
+		expandedPunchParts[part] = nil
+	end
+end
+
+local function applyPunchHitboxesInContainers()
+	pcall(function()
+		local char = lp.Character
+		if char then
+			for _, child in ipairs(char:GetChildren()) do
+				expandPunchToolHitbox(child)
+			end
+		end
+		local backpack = lp:FindFirstChild("Backpack")
+		if backpack then
+			for _, item in ipairs(backpack:GetChildren()) do
+				expandPunchToolHitbox(item)
+			end
+		end
+	end)
+end
+
+local function equipPunchIfNeeded()
+	pcall(function()
+		applyPunchHitboxesInContainers()
+		local char = lp.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local backpack = lp:FindFirstChild("Backpack")
+		if not char or not hum or not backpack then return end
+
+		for _, child in ipairs(char:GetChildren()) do
+			if isPunchTool(child) then
+				expandPunchToolHitbox(child)
+				return
+			end
+		end
+		for _, item in ipairs(backpack:GetChildren()) do
+			if isPunchTool(item) then
+				expandPunchToolHitbox(item)
+				hum:EquipTool(item)
+				break
+			end
+		end
+	end)
+end
+
+-- Sin ClickButton1 para no interferir ni bloquear el chat ni la UI
+local function executePunch()
+	pcall(function()
+		applyPunchHitboxesInContainers()
+
+		local punchEvent = lp:FindFirstChild("Punch") or replicatedStorage:FindFirstChild("Punch")
+		if punchEvent and punchEvent:IsA("RemoteEvent") then
+			punchEvent:FireServer()
+		end
+
+		local muscleEvent = lp:FindFirstChild("muscleEvent")
+		if muscleEvent and muscleEvent:IsA("RemoteEvent") then
+			muscleEvent:FireServer("punch", "left")
+			muscleEvent:FireServer("punch", "right")
+		end
+
+		local char = lp.Character
+		if char then
+			for _, tool in ipairs(char:GetChildren()) do
+				if isPunchTool(tool) then
+					tool:Activate()
+				end
+			end
+		end
+	end)
+end
+
+-- =====================================================================
+-- REBIRTH SILENCIOSO
+-- =====================================================================
+local function fireGuiButtonReliable(btn)
+	if not btn or not btn:IsA("GuiButton") then return end
+	if typeof(firesignal) == "function" then
+		pcall(function() firesignal(btn.MouseButton1Down) end)
+		pcall(function() firesignal(btn.MouseButton1Click) end)
+		pcall(function() firesignal(btn.Activated) end)
+	end
+	if typeof(getconnections) == "function" then
+		for _, signal in ipairs({ btn.MouseButton1Down, btn.MouseButton1Click, btn.Activated }) do
+			pcall(function()
+				for _, conn in ipairs(getconnections(signal)) do
+					if conn.Function then
+						pcall(conn.Function)
+					end
+				end
+			end)
+		end
+	end
+end
+
+local function executeRebirthAttempt()
+	pcall(function()
+		local rEvents = replicatedStorage:FindFirstChild("rEvents")
+		local rebirthRemote = rEvents and (rEvents:FindFirstChild("rebirthRemote") or rEvents:FindFirstChild("rebirthEvent"))
+		if rebirthRemote then
+			if rebirthRemote:IsA("RemoteFunction") then
+				task.spawn(function()
+					pcall(function()
+						rebirthRemote:InvokeServer("rebirthRequest")
+					end)
+				end)
+				return
+			elseif rebirthRemote:IsA("RemoteEvent") then
+				rebirthRemote:FireServer("rebirthRequest")
+				return
+			end
+		end
+
+		local playerGui = lp:FindFirstChild("PlayerGui")
+		local gameGui = playerGui and playerGui:FindFirstChild("gameGui")
+		local rebirthMenu = gameGui and gameGui:FindFirstChild("rebirthNewMenu")
+		local content = rebirthMenu and rebirthMenu:FindFirstChild("Content")
+		local confirmBtn = content and content:FindFirstChild("ConfimButton")
+		if confirmBtn and confirmBtn:IsA("GuiButton") and confirmBtn.Visible and confirmBtn.Active then
+			fireGuiButtonReliable(confirmBtn)
+		end
+	end)
+end
+
+lp.CharacterAdded:Connect(function(newChar)
+	table.clear(expandedPunchParts)
+
+	if flyEnabled then
+		task.wait(0.25)
+		setFlyState(true)
+	else
+		cleanupFlyInstances()
+	end
+
+	if not antiRecoveryEnabled then return end
+	local hrp = newChar:WaitForChild("HumanoidRootPart", 5)
+	local hum = newChar:WaitForChild("Humanoid", 5)
+	if not hrp then return end
+	task.wait(0.35)
+
+	if lastSafeCFrame and hrp.Position.Y < -40 then
+		local pos = lastSafeCFrame.Position
+		hrp.CFrame = CFrame.lookAt(pos, pos + getFlatLook(lastSafeCFrame), Vector3.yAxis)
+		uprightCharacter(hrp, hum)
+	end
+end)
+
+-- =====================================================================
+-- CONTROLES DE APARTADO: FAST FARM & REBIRTH (CONTROLADOR PERSONALIZABLE)
+-- =====================================================================
+repRebirthTab:AddSwitch("Auto Rebirth (Silent)", function(state)
+	autoRebirthEnabled = state
+	updateRepRebirthStatus()
+	if state then
+		task.spawn(function()
+			while autoRebirthEnabled do
+				executeRebirthAttempt()
+				task.wait(1.5)
+			end
+			updateRepRebirthStatus()
+		end)
+	end
+end)
+
+local maxAllowedUnboundedSpeed = 1000
+local maxAllowedSafeSpeed = 60
+local repsPerSecond = 35
+
+local fastStartClock = os.clock()
+local initialStrengthValue = nil
+
+repRebirthTab:AddLabel("--- Fast Farm ---")
+local fastStatusLbl = repRebirthTab:AddLabel("Status: Inactive")
+local fastRuntimeLbl = repRebirthTab:AddLabel("Runtime: 0d 0h 0m 0s")
+local fastStatsLbl = repRebirthTab:AddLabel("Strength: -- | Gained: --")
+local fastSpeedLbl = repRebirthTab:AddLabel("Reps/s: " .. tostring(repsPerSecond) .. " (Safe Max: 60)")
+repRebirthTab:AddLabel("Turn off Controlled Speed to set max up to 1000 Reps/s.")
+
+local function formatFastRuntime(seconds)
+	local total = math.max(0, math.floor(seconds))
+	local days = math.floor(total / 86400)
+	local hours = math.floor((total % 86400) / 3600)
+	local mins = math.floor((total % 3600) / 60)
+	local secs = total % 60
+	return string.format("%dd %dh %dm %ds", days, hours, mins, secs)
+end
+
+local function getPlayerStrengthStat()
+	local val = nil
+	pcall(function()
+		local leaderstats = lp:FindFirstChild("leaderstats")
+		if leaderstats then
+			local strStat = leaderstats:FindFirstChild("Strength") or leaderstats:FindFirstChild("Fuerza")
+			if strStat and strStat:IsA("ValueBase") then
+				val = tonumber(strStat.Value)
+				return
+			end
+		end
+
+		for _, child in ipairs(lp:GetChildren()) do
+			if child:IsA("NumberValue") or child:IsA("IntValue") then
+				local lower = string.lower(child.Name)
+				if lower == "strength" or lower == "fuerza" then
+					val = tonumber(child.Value)
+					return
+				end
+			end
+		end
+	end)
+	return val
+end
+
+local function getActiveRepsPerSecond()
+	local speed = math.floor(tonumber(repsPerSecond) or 35)
+	if controlledSpeedEnabled then
+		return math.clamp(speed, 1, maxAllowedSafeSpeed)
+	end
+	return math.clamp(speed, 1, maxAllowedUnboundedSpeed)
+end
+
+local function canExecuteFastRep(char, hum)
+	if not char or not hum then
+		return false
+	end
+	if flyEnabled then
+		return false
+	end
+	return true
+end
+
+local function runFastRepBurst(count)
+	pcall(function()
+		local char = lp.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not canExecuteFastRep(char, hum) then
+			return
+		end
+
+		local times = math.max(1, math.floor(tonumber(count) or 1))
+		local muscleEvent = lp:FindFirstChild("muscleEvent")
+
+		for _ = 1, times do
+			for _, child in ipairs(char:GetChildren()) do
+				if child:IsA("Tool") then
+					child:Activate()
+				end
+			end
+
+			if muscleEvent and muscleEvent:IsA("RemoteEvent") then
+				muscleEvent:FireServer("rep")
+			end
+		end
+	end)
+end
+
+local function refreshFastSpeedLabel()
+	local activeSpeed = getActiveRepsPerSecond()
+	if controlledSpeedEnabled then
+		fastSpeedLbl.Text = "Reps/s: " .. tostring(activeSpeed) .. " (Safe Max: " .. tostring(maxAllowedSafeSpeed) .. ")"
+	else
+		fastSpeedLbl.Text = "Reps/s: " .. tostring(activeSpeed) .. " (Custom Max: " .. tostring(maxAllowedUnboundedSpeed) .. ")"
+	end
+end
+
+local function setCustomRepsSpeed(rawVal, autoUnlock)
+	local num = tonumber(rawVal)
+	if not num then return end
+	num = math.floor(num)
+	if num < 1 then num = 1 end
+	if num > maxAllowedUnboundedSpeed then num = maxAllowedUnboundedSpeed end
+
+	repsPerSecond = num
+	if autoUnlock and repsPerSecond > maxAllowedSafeSpeed and controlledSpeedEnabled then
+		controlledSpeedEnabled = false
+	end
+	refreshFastSpeedLabel()
+end
+
+repRebirthTab:AddSwitch("Controlled Speed (Safe 60 Max)", function(state)
+	controlledSpeedEnabled = state
+	if state and repsPerSecond > maxAllowedSafeSpeed then
+		repsPerSecond = maxAllowedSafeSpeed
+	end
+	refreshFastSpeedLabel()
+	updateRepRebirthStatus()
+end)
+
+repRebirthTab:AddSwitch("Fast Rep", function(state)
+	fastRepEnabled = state
+	updateRepRebirthStatus()
+	fastStatusLbl.Text = "Status: " .. (fastRepEnabled and "Active" or "Inactive")
+	if state then
+		task.spawn(function()
+			while fastRepEnabled do
+				local activeSpeed = getActiveRepsPerSecond()
+				if activeSpeed <= 60 then
+					runFastRepBurst(1)
+					task.wait(1 / activeSpeed)
+				else
+					-- Para velocidades altas (>60 Reps/s), reparte envíos por frame sin congelar
+					local dt = runService.Heartbeat:Wait()
+					local burst = math.clamp(math.floor((activeSpeed * dt) + 0.5), 1, 50)
+					runFastRepBurst(burst)
+				end
+			end
+			updateRepRebirthStatus()
+			fastStatusLbl.Text = "Status: Inactive"
+		end)
+	end
+end)
+
+-- Controlador directo para escribir tu propia velocidad máxima (1 - 1000)
+pcall(function()
+	repRebirthTab:AddTextBox("Set Max Reps/s (1 - 1000)", function(txt)
+		setCustomRepsSpeed(txt, true)
+	end)
+end)
+
+-- Controlador deslizante (Slider) para ajustar la velocidad al gusto
+pcall(function()
+	repRebirthTab:AddSlider("Reps/s Controller", function(val)
+		setCustomRepsSpeed(val, true)
+	end, {
+		["min"] = 1,
+		["max"] = maxAllowedUnboundedSpeed,
+		["readonly"] = false
+	})
+end)
+
+-- Ajuste fino +1 / -1
+repRebirthTab:AddButton("+1 Reps/s", function()
+	setCustomRepsSpeed(getActiveRepsPerSecond() + 1, true)
+end)
+
+repRebirthTab:AddButton("-1 Reps/s", function()
+	setCustomRepsSpeed(getActiveRepsPerSecond() - 1, false)
+end)
+
+task.spawn(function()
+	while true do
+		fastRuntimeLbl.Text = "Runtime: " .. formatFastRuntime(os.clock() - fastStartClock)
+
+		local currentStrength = getPlayerStrengthStat()
+		if currentStrength ~= nil then
+			if initialStrengthValue == nil or currentStrength < initialStrengthValue then
+				initialStrengthValue = currentStrength
+			end
+			local gained = currentStrength - initialStrengthValue
+			fastStatsLbl.Text = "Strength: " .. formatCompactStat(currentStrength) .. " | Gained: " .. formatCompactStat(gained)
+		end
+
+		if fastRepEnabled then
+			fastStatusLbl.Text = "Status: Active"
+		else
+			fastStatusLbl.Text = "Status: Inactive"
+		end
+
+		task.wait(0.4)
+	end
+end)
+
+-- =====================================================================
+-- CONTROLES DE APARTADO: AUTO BOSS (SOLO UNA OPCIÓN)
+-- =====================================================================
+bossTab:AddSwitch("Auto Boss", function(state)
+	autoBossEnabled = state
+
+	if bossTpConnection then
+		bossTpConnection:Disconnect()
+		bossTpConnection = nil
+	end
+
+	dodgeEndClock = 0
+	lastTriggeredStompKey = nil
+
+	if not state then
+		restorePunchHitboxes()
+		activeBossTarget = nil
+		setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Off")
+		return
+	end
+
+	setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Scanning...")
+	equipPunchIfNeeded()
+
+	bossTpConnection = runService.Heartbeat:Connect(function()
+		if not autoBossEnabled then return end
+		if not activeBossTarget or not isBossAlive(activeBossTarget) then
+			activeBossTarget = findActiveBoss()
+		end
+		if activeBossTarget and isBossAlive(activeBossTarget) then
+			positionForBossCombat(activeBossTarget)
+		else
+			activeBossTarget = nil
+		end
+	end)
+
+	task.spawn(function()
+		while autoBossEnabled do
+			local boss = findActiveBoss()
+			if boss then
+				activeBossTarget = boss
+				local _, _, hpText = readBossHP(boss)
+				local dodging = os.clock() < dodgeEndClock
+				setLabelIfChanged(bossHpLabel, "bossHp", "HP: " .. hpText)
+				setLabelIfChanged(
+					bossStatusLabel,
+					"bossStatus",
+					"Boss: " .. getBossTitle(boss) .. (dodging and " | Stomp Dodge 3s (300)" or " | Hitting (10)")
+				)
+				if not dodging then
+					equipPunchIfNeeded()
+					executePunch()
+				end
+			else
+				activeBossTarget = nil
+				setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Waiting...")
+				setLabelIfChanged(bossHpLabel, "bossHp", "HP: -- / --")
+			end
+			task.wait(0.05)
+		end
+		setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Off")
+	end)
+end)
+
+-- =====================================================================
+-- CONTROLES DE APARTADO: SESSION / SERVER
+-- =====================================================================
+sessionTab:AddLabel("Anti-AFK: Always ON")
+
+sessionTab:AddButton("Fly", function()
+	setFlyState(not flyEnabled)
+end)
+
+sessionTab:AddSwitch("Auto-Recovery (Respawn & Anti-Void)", function(state)
+	antiRecoveryEnabled = state
+end)
+
+sessionTab:AddSwitch("Auto-Rejoin", function(state)
+	autoRejoinEnabled = state
+end)
+
+sessionTab:AddButton("Server Hop", function()
+	doServerHop()
+end)
+
+-- Asegurar desplazamiento activo sin alterar tamaño ni forma de las ventanas
+local function enableSmoothScrolling()
+	task.defer(function()
+		pcall(function()
+			local roots = {}
+			local pg = lp:FindFirstChild("PlayerGui")
+			if pg then table.insert(roots, pg) end
+			if coreGui then table.insert(roots, coreGui) end
+
+			for _, root in ipairs(roots) do
+				for _, desc in ipairs(root:GetDescendants()) do
+					if desc:IsA("ScrollingFrame") then
+						desc.Active = true
+						desc.ScrollingEnabled = true
+					end
+				end
+			end
+		end)
+	end)
+end
+
+enableSmoothScrolling()
+
+-- Contador de vida del boss en tiempo real + Anti-Void (sin mover durante combate activo con Auto Boss)
+task.spawn(function()
+	while true do
+		local char = lp.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hrp then
+			if hrp.Position.Y >= -40 then
+				lastSafeCFrame = hrp.CFrame
+			elseif antiRecoveryEnabled and lastSafeCFrame and not autoBossEnabled then
+				local pos = lastSafeCFrame.Position
+				hrp.CFrame = CFrame.lookAt(pos, pos + getFlatLook(lastSafeCFrame), Vector3.yAxis)
+				uprightCharacter(hrp, hum)
+			end
+		end
+
+		local boss = findActiveBoss()
+		if boss then
+			local _, _, hpText = readBossHP(boss)
+			setLabelIfChanged(bossHpLabel, "bossHp", "HP: " .. hpText)
+			if not autoBossEnabled then
+				setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: " .. getBossTitle(boss))
+			end
+		elseif not autoBossEnabled then
+			setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Waiting...")
+			setLabelIfChanged(bossHpLabel, "bossHp", "HP: -- / --")
+		end
+
+		task.wait(0.25)
+	end
+end)
