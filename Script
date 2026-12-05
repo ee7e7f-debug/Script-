@@ -309,7 +309,7 @@ local flyBodyVelocity = nil
 local flyBodyGyro = nil
 local flySpeed = 80
 local minFlySpeed = 10
-local maxFlySpeed = 400
+local maxFlySpeed = 10000
 
 -- Variables del Auto Boss único (10 studs normal, 300 studs por 3s al hacer Stomp)
 local autoBossEnabled = false
@@ -451,7 +451,7 @@ end
 
 local function refreshFlySpeedLabel()
 	if scriptDestroyed or not flySpeedLabel then return end
-	flySpeedLabel.Text = "Fly Speed: " .. tostring(flySpeed) .. " | State: " .. (flyEnabled and "ON" or "OFF")
+	flySpeedLabel.Text = "Fly Speed: " .. tostring(flySpeed) .. " / " .. tostring(maxFlySpeed) .. " | State: " .. (flyEnabled and "ON" or "OFF")
 end
 
 local function setFlySpeed(rawVal)
@@ -490,14 +490,14 @@ local function setFlyState(enabled)
 
 	local bv = Instance.new("BodyVelocity")
 	bv.Name = "UtilityHubFlyVel"
-	bv.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+	bv.MaxForce = Vector3.new(1e8, 1e8, 1e8)
 	bv.Velocity = Vector3.zero
 	bv.Parent = hrp
 	flyBodyVelocity = bv
 
 	local bg = Instance.new("BodyGyro")
 	bg.Name = "UtilityHubFlyGyro"
-	bg.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+	bg.MaxTorque = Vector3.new(1e8, 1e8, 1e8)
 	bg.P = 1e4
 	bg.D = 500
 	bg.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + getFlatLook(hrp.CFrame), Vector3.yAxis)
@@ -1376,7 +1376,7 @@ flyTab:AddButton("Fly", function()
 	setFlyState(not flyEnabled)
 end)
 
-flySpeedLabel = flyTab:AddLabel("Fly Speed: " .. tostring(flySpeed) .. " | State: OFF")
+flySpeedLabel = flyTab:AddLabel("Fly Speed: " .. tostring(flySpeed) .. " / " .. tostring(maxFlySpeed) .. " | State: OFF")
 
 pcall(function()
 	flyTab:AddTextBox("Set Fly Speed (" .. tostring(minFlySpeed) .. " - " .. tostring(maxFlySpeed) .. ")", function(txt)
