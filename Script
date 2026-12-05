@@ -72,12 +72,44 @@ local function getGuiRoots()
 	return roots
 end
 
+local function getExtraGuiContainers()
+	local containers = {}
+	local fnList = {}
+	if typeof(gethui) == "function" then table.insert(fnList, gethui) end
+	if typeof(gethiddenui) == "function" then table.insert(fnList, gethiddenui) end
+	if typeof(get_hidden_gui) == "function" then table.insert(fnList, get_hidden_gui) end
+
+	for _, fn in ipairs(fnList) do
+		pcall(function()
+			local res = fn()
+			if typeof(res) == "Instance" then
+				table.insert(containers, res)
+			elseif typeof(res) == "table" then
+				for _, item in ipairs(res) do
+					if typeof(item) == "Instance" then
+						table.insert(containers, item)
+					end
+				end
+			end
+		end)
+	end
+	return containers
+end
+
+local function getAllGuiRoots()
+	local roots = getGuiRoots()
+	for _, extra in ipairs(getExtraGuiContainers()) do
+		table.insert(roots, extra)
+	end
+	return roots
+end
+
 local function snapshotExistingGuis()
 	local seen = {}
 	pcall(function()
-		for _, root in ipairs(getGuiRoots()) do
+		for _, root in ipairs(getAllGuiRoots()) do
 			for _, gui in ipairs(root:GetChildren()) do
-				if gui:IsA("ScreenGui") then
+				if gui:IsA("ScreenGui") or gui:IsA("GuiObject") then
 					seen[gui] = true
 				end
 			end
@@ -88,9 +120,9 @@ end
 
 local function registerNewGuis(beforeMap)
 	pcall(function()
-		for _, root in ipairs(getGuiRoots()) do
+		for _, root in ipairs(getAllGuiRoots()) do
 			for _, gui in ipairs(root:GetChildren()) do
-				if gui:IsA("ScreenGui") and not beforeMap[gui] then
+				if (gui:IsA("ScreenGui") or gui:IsA("GuiObject")) and not beforeMap[gui] then
 					createdGuis[gui] = true
 					hubTrackedInstances[gui] = true
 				end
@@ -1189,7 +1221,7 @@ bossTab:AddSwitch("Auto Boss", function(state)
 end)
 
 -- =====================================================================
--- CERRAR SCRIPT (APAGAR TODO, BLOQUEAR RE-EJECUCIÓN Y DESTRUIR UI)
+-- CERRAR SCRIPT (DESHACER VENTANA, APAGAR TODO Y BLOQUEAR RE-EJECUCIÓN)
 -- =====================================================================
 local hubKeywords = {
 	"boss & utility hub",
@@ -1199,7 +1231,9 @@ local hubKeywords = {
 	"reps/s controller",
 	"close script",
 	"auto rebirth (silent)",
-	"controlled speed (safe 60 max)"
+	"controlled speed (safe 60 max)",
+	"set fly speed",
+	"set max reps/s"
 }
 
 local function purgeGuiObjectAndChildren(guiObj)
@@ -1215,8 +1249,36 @@ local function purgeGuiObjectAndChildren(guiObj)
 		end
 	end)
 	pcall(function()
+		for _, desc in ipairs(guiObj:GetDescendants()) do
+			if desc:IsA("GuiObject") then
+				desc.Visible = false
+			end
+		end
+	end)
+	pcall(function()
 		guiObj:Destroy()
 	end)
+end
+
+local function guiMatchesHub(gui)
+	if createdGuis[gui] or hubTrackedInstances[gui] then
+		return true
+	end
+	local guiNameLower = string.lower(gui.Name or "")
+	if string.find(guiNameLower, "elerium", 1, true) or string.find(guiNameLower, "shock", 1, true) then
+		return true
+	end
+	for _, desc in ipairs(gui:GetDescendants()) do
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
+			local lowerTxt = string.lower(desc.Text or "")
+			for _, kw in ipairs(hubKeywords) do
+				if string.find(lowerTxt, kw, 1, true) then
+					return true
+				end
+			end
+		end
+	end
+	return false
 end
 
 local function destroyAllHubPanels()
@@ -1245,27 +1307,10 @@ local function destroyAllHubPanels()
 	end)
 
 	pcall(function()
-		for _, root in ipairs(getGuiRoots()) do
-			for _, gui in ipairs(root:GetChildren()) do
-				if gui:IsA("ScreenGui") then
-					local shouldRemove = createdGuis[gui] == true or hubTrackedInstances[gui] == true
-					if not shouldRemove then
-						for _, desc in ipairs(gui:GetDescendants()) do
-							if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
-								local lowerTxt = string.lower(desc.Text or "")
-								for _, kw in ipairs(hubKeywords) do
-									if string.find(lowerTxt, kw, 1, true) then
-										shouldRemove = true
-										break
-									end
-								end
-							end
-							if shouldRemove then break end
-						end
-					end
-					if shouldRemove then
-						purgeGuiObjectAndChildren(gui)
-					end
+		for _, root in ipairs(getAllGuiRoots()) do
+			for _, child in ipairs(root:GetChildren()) do
+				if (child:IsA("ScreenGui") or child:IsA("GuiObject")) and guiMatchesHub(child) then
+					purgeGuiObjectAndChildren(child)
 				end
 			end
 		end
@@ -1273,7 +1318,6 @@ local function destroyAllHubPanels()
 end
 
 local function closeScriptCompletely()
-	-- Apagar todas las banderas de ejecución primero para detener bucles y callbacks al instante
 	scriptDestroyed = true
 	autoQueueOnTeleportEnabled = false
 	queuedForTeleport = false
@@ -1320,7 +1364,10 @@ local function closeScriptCompletely()
 	restorePunchHitboxes()
 	destroyAllHubPanels()
 
-	task.delay(0.15, function()
+	task.delay(0.1, function()
+		destroyAllHubPanels()
+	end)
+	task.delay(0.35, function()
 		destroyAllHubPanels()
 	end)
 end
@@ -1361,7 +1408,7 @@ local function enableSmoothScrolling()
 	task.defer(function()
 		if scriptDestroyed then return end
 		pcall(function()
-			for _, root in ipairs(getGuiRoots()) do
+			for _, root in ipairs(getAllGuiRoots()) do
 				for _, desc in ipairs(root:GetDescendants()) do
 					if desc:IsA("ScrollingFrame") then
 						desc.Active = true
