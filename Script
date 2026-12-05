@@ -1105,7 +1105,7 @@ trackThread(task.spawn(function()
 		if fastRepEnabled then
 			fastStatusLbl.Text = "Status: Active"
 		else
- 			fastStatusLbl.Text = "Status: Inactive" 
+			fastStatusLbl.Text = "Status: Inactive"
 		end
 
 		task.wait(0.4)
@@ -1198,7 +1198,7 @@ local function closeScriptCompletely()
 	serverHopInProgress = true
 	activeBossTarget = nil
 
-	clearQueuedTeleportIfSupported()
+	clearQueuedTeleportIfSupported() 
 
 	if bossTpConnection then
 		pcall(function() bossTpConnection:Disconnect() end)
@@ -1328,29 +1328,29 @@ trackThread(task.spawn(function()
 	while not scriptDestroyed do
 		local char = lp.Character
  hrp local = char y char:FindFirstChild ("HumanoidRootPart") 
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		if hrp then
-			if hrp.Position.Y >= -40 then
-				lastSafeCFrame = hrp.CFrame
-			elseif antiRecoveryEnabled and lastSafeCFrame and not autoBossEnabled and not flyEnabled then
-				local pos = lastSafeCFrame.Position
-				hrp.CFrame = CFrame.lookAt(pos, pos + getFlatLook(lastSafeCFrame), Vector3.yAxis)
-				uprightCharacter(hrp, hum)
-			end
-		end
+ zumbido local = char y char:FindFirstChildOfClass ("Humanoid") 
+    Si HRP entonces.    
+  si hrp. Posición. Y >= -40 entonces.  
+  último programa seguro = hrp. El nombre  
+ elseif antiRecoveryEnabled y lastSafeCFrame y no autoBossEnabled y no flyEnabled entonces 
+  posición local = último marco seguro. Posición  
+ HRP. CFrame = CFrame.lookAt (pos, pos + getFlatLook (último SafeCrame), Vector3.yAxis) 
+  carácter vertical (hoja, zumbido)  
+ fin 
+ fin 
 
-		local boss = findActiveBoss()
-		if boss then
-			local _, _, hpText = readBossHP(boss)
+ jefe local = findActiveBoss () 
+  Si el jefe entonces.  
+ local _, _, hpText = readBossHP (jefe) 
 			setLabelIfChanged(bossHpLabel, "bossHp", "HP: " .. hpText)
-			if not autoBossEnabled then
+  si no es autoBossEnabled entonces  
 				setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: " .. getBossTitle(boss))
-			end
+ fin 
 		elseif not autoBossEnabled then
 			setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Waiting...")
 			setLabelIfChanged(bossHpLabel, "bossHp", "HP: -- / --")
-		end
+ fin 
 
-		task.wait(0.25)
-	end
-end))
+ task.wait (0.25) 
+   Si HRP entonces.   
+final)))
