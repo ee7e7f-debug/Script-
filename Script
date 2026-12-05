@@ -11,24 +11,166 @@ local teleportService = game:GetService("TeleportService")
 local httpService = game:GetService("HttpService")
 local lp = players.LocalPlayer
 
+-- Auto-ejecución al cambiar de servidor (pega tu URL raw aquí cuando la tengas)
+local rawScriptUrl = ""
+local autoQueueOnTeleportEnabled = true
+local queuedForTeleport = false
+local selfSourceCode = nil
+
+pcall(function()
+	if typeof(debug) == "table" and typeof(debug.info) == "function" and typeof(readfile) == "function" then
+		local src = debug.info(1, "s")
+		if typeof(src) == "string" and #src > 20 and not string.find(src, "^%[") then
+			local okRead, content = pcall(readfile, src)
+			if okRead and typeof(content) == "string" and #content > 50 then
+				selfSourceCode = content
+			end
+		end
+	end
+end)
+
 -- Variables de reconexión, server hop y recovery
 local autoRejoinEnabled = false
 local antiRecoveryEnabled = true
 local rejoinInProgress = false
 local serverHopInProgress = false
 local lastSafeCFrame = nil
+local scriptDestroyed = false
+local activeConnections = {}
+local activeThreads = {}
+local createdGuis = {}
+
+local function trackConnection(conn)
+	if conn then
+		table.insert(activeConnections, conn)
+	end
+	return conn
+end
+
+local function trackThread(th)
+	if th then
+		table.insert(activeThreads, th)
+	end
+	return th
+end
+
+local function snapshotExistingGuis()
+	local seen = {}
+	pcall(function()
+		local roots = {}
+		local pg = lp:FindFirstChild("PlayerGui")
+		if pg then table.insert(roots, pg) end
+		if coreGui then table.insert(roots, coreGui) end
+
+		for _, root in ipairs(roots) do
+			for _, gui in ipairs(root:GetChildren()) do
+				if gui:IsA("ScreenGui") then
+					seen[gui] = true
+				end
+			end
+		end
+	end)
+	return seen
+end
+
+local function registerNewGuis(beforeMap)
+	pcall(function()
+		local roots = {}
+		local pg = lp:FindFirstChild("PlayerGui")
+		if pg then table.insert(roots, pg) end
+		if coreGui then table.insert(roots, coreGui) end
+
+		for _, root in ipairs(roots) do
+			for _, gui in ipairs(root:GetChildren()) do
+				if gui:IsA("ScreenGui") and not beforeMap[gui] then
+					createdGuis[gui] = true
+				end
+			end
+		end
+	end)
+end
+
+local function getQueueTeleportFunction()
+	if typeof(queue_on_teleport) == "function" then
+		return queue_on_teleport
+	end
+	if typeof(queueonteleport) == "function" then
+		return queueonteleport
+	end
+	if typeof(syn) == "table" and typeof(syn.queue_on_teleport) == "function" then
+		return syn.queue_on_teleport
+	end
+	if typeof(fluxus) == "table" and typeof(fluxus.queue_on_teleport) == "function" then
+		return fluxus.queue_on_teleport
+	end
+	if typeof(krnl) == "table" and typeof(krnl.queue_on_teleport) == "function" then
+		return krnl.queue_on_teleport
+	end
+	return nil
+end
+
+local function clearQueuedTeleportIfSupported()
+	pcall(function()
+		if typeof(clear_queue_on_teleport) == "function" then
+			clear_queue_on_teleport()
+		end
+	end)
+	pcall(function()
+		local qFn = getQueueTeleportFunction()
+		if qFn then
+			qFn("")
+		end
+	end)
+end
+
+local function queueScriptForNextServer()
+	if not autoQueueOnTeleportEnabled or scriptDestroyed or queuedForTeleport then return end
+	if getgenv and getgenv()._ShockHubClosed then return end
+
+	local queueFn = getQueueTeleportFunction()
+	if not queueFn then return end
+
+	pcall(function()
+		if typeof(rawScriptUrl) == "string" and rawScriptUrl ~= "" then
+			local payload = 'if not (getgenv and getgenv()._ShockHubClosed) then loadstring(game:HttpGet("' .. rawScriptUrl .. '", true))() end'
+			queueFn(payload)
+			queuedForTeleport = true
+		elseif typeof(selfSourceCode) == "string" and #selfSourceCode > 50 then
+			local wrapped = "if not (getgenv and getgenv()._ShockHubClosed) then\n" .. selfSourceCode .. "\nend"
+			queueFn(wrapped)
+			queuedForTeleport = true
+		end
+	end)
+end
+
+if getgenv then
+	getgenv()._ShockHubClosed = false
+end
+
+pcall(function()
+	trackConnection(lp.OnTeleport:Connect(function(teleportState)
+		if scriptDestroyed or not autoQueueOnTeleportEnabled then return end
+		if teleportState == Enum.TeleportState.Started
+			or teleportState == Enum.TeleportState.InProgress
+			or teleportState == Enum.TeleportState.WaitingForServer then
+			queueScriptForNextServer()
+		end
+	end))
+end)
 
 -- Anti-AFK activado automáticamente desde el inicio
 pcall(function()
-	lp.Idled:Connect(function()
+	trackConnection(lp.Idled:Connect(function()
+		if scriptDestroyed then return end
 		virtualUser:CaptureController()
 		virtualUser:ClickButton2(Vector2.new())
-	end)
+	end))
 end)
 
 local function doRejoin()
-	if rejoinInProgress then return end
+	if rejoinInProgress or scriptDestroyed then return end
 	rejoinInProgress = true
+	queueScriptForNextServer()
 	pcall(function()
 		task.wait(2)
 		if #players:GetPlayers() <= 1 then
@@ -42,8 +184,9 @@ local function doRejoin()
 end
 
 local function doServerHop()
-	if serverHopInProgress then return end
+	if serverHopInProgress or scriptDestroyed then return end
 	serverHopInProgress = true
+	queueScriptForNextServer()
 
 	pcall(function()
 		local cursor = ""
@@ -92,27 +235,29 @@ end
 
 -- Listener de desconexión / error (solo actúa si Auto-Rejoin está activado)
 pcall(function()
-	guiService.ErrorMessageChanged:Connect(function()
-		if not autoRejoinEnabled then return end
+	trackConnection(guiService.ErrorMessageChanged:Connect(function()
+		if scriptDestroyed or not autoRejoinEnabled then return end
 		local errMsg = guiService:GetErrorMessage()
 		if errMsg and errMsg ~= "" then
 			doRejoin()
 		end
-	end)
+	end))
 end)
 
 -- Cargar la librería de interfaz (Elerium Hub)
+local existingGuisBeforeLoad = snapshotExistingGuis()
 local library = loadstring(game:HttpGet("https://gist.githubusercontent.com/vyuxaqx/e041d7f5912c4dd2f65fe2d4f63f1641/raw/b362068b6c3ec3862b7c31bfce073500b44b99ed/eleriumLibraryMod.luau", true))()
 local window = library:AddWindow("Boss & Utility Hub", {
 	main_color = Color3.fromRGB(50, 50, 50),
 	min_size = Vector2.new(450, 380),
 	can_resize = true
 })
+registerNewGuis(existingGuisBeforeLoad)
 
--- Apartados principales
+-- Apartados visibles principales
 local bossTab = window:AddTab("Auto Boss")
 local repRebirthTab = window:AddTab("Fast Farm & Rebirth")
-local sessionTab = window:AddTab("Session / Server")
+local flyTab = window:AddTab("Fly")
 
 -- Variables de control (todo desactivado al iniciar)
 local autoRebirthEnabled = false
@@ -122,7 +267,9 @@ local flyEnabled = false
 local flyConnection = nil
 local flyBodyVelocity = nil
 local flyBodyGyro = nil
-local flySpeed = 65
+local flySpeed = 80
+local minFlySpeed = 10
+local maxFlySpeed = 400
 
 -- Variables del Auto Boss único (10 studs normal, 300 studs por 3s al hacer Stomp)
 local autoBossEnabled = false
@@ -157,7 +304,7 @@ local petExclusionKeywords = {
 	"viewport"
 }
 
--- Etiquetas en Auto Boss (detector + contador de vida)
+-- Etiquetas en Auto Boss y Fast Farm
 local bossStatusLabel = bossTab:AddLabel("Boss: Waiting...")
 local bossHpLabel = bossTab:AddLabel("HP: -- / --")
 local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF")
@@ -167,7 +314,7 @@ local lastBossHp = ""
 local lastRepRebirthText = ""
 
 local function setLabelIfChanged(labelObj, cacheKey, newText)
-	if not labelObj then return end
+	if scriptDestroyed or not labelObj then return end
 	if cacheKey == "bossStatus" then
 		if lastBossStatus ~= newText then
 			lastBossStatus = newText
@@ -187,6 +334,7 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 end
 
 local function updateRepRebirthStatus()
+	if scriptDestroyed then return end
 	setLabelIfChanged(
 		repRebirthStatusLabel,
 		"repRebirth",
@@ -196,8 +344,10 @@ local function updateRepRebirthStatus()
 end
 
 -- =====================================================================
--- FUNCIÓN FLY (SOPORTE MÓVIL / JOYSTICK Y PC + POSTURA VERTICAL)
+-- FUNCIÓN FLY (SOPORTE MÓVIL / JOYSTICK Y PC + VELOCIDAD AJUSTABLE)
 -- =====================================================================
+local flySpeedLabel = nil
+
 local function getFlatLook(cframeObj)
 	local lookVec = cframeObj and cframeObj.LookVector or Vector3.new(0, 0, -1)
 	local horiz = Vector3.new(lookVec.X, 0, lookVec.Z)
@@ -231,13 +381,24 @@ local function stopFlyPhysicsOnly()
 		flyConnection = nil
 	end
 	if flyBodyVelocity then
-		flyBodyVelocity:Destroy()
+		pcall(function() flyBodyVelocity:Destroy() end)
 		flyBodyVelocity = nil
 	end
 	if flyBodyGyro then
-		flyBodyGyro:Destroy()
+		pcall(function() flyBodyGyro:Destroy() end)
 		flyBodyGyro = nil
 	end
+	pcall(function()
+		local char = lp.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			for _, child in ipairs(hrp:GetChildren()) do
+				if child.Name == "UtilityHubFlyVel" or child.Name == "UtilityHubFlyGyro" then
+					child:Destroy()
+				end
+			end
+		end
+	end)
 end
 
 local function cleanupFlyInstances()
@@ -248,9 +409,22 @@ local function cleanupFlyInstances()
 	uprightCharacter(hrp, hum)
 end
 
+local function refreshFlySpeedLabel()
+	if scriptDestroyed or not flySpeedLabel then return end
+	flySpeedLabel.Text = "Fly Speed: " .. tostring(flySpeed) .. " | State: " .. (flyEnabled and "ON" or "OFF")
+end
+
+local function setFlySpeed(rawVal)
+	local num = tonumber(rawVal)
+	if not num then return end
+	flySpeed = math.clamp(math.floor(num + 0.5), minFlySpeed, maxFlySpeed)
+	refreshFlySpeedLabel()
+end
+
 local function setFlyState(enabled)
-	flyEnabled = enabled
+	flyEnabled = enabled and not scriptDestroyed
 	stopFlyPhysicsOnly()
+	refreshFlySpeedLabel()
 
 	if not flyEnabled then
 		local char = lp.Character
@@ -265,6 +439,7 @@ local function setFlyState(enabled)
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	if not hrp or not hum then
 		flyEnabled = false
+		refreshFlySpeedLabel()
 		return
 	end
 
@@ -275,14 +450,14 @@ local function setFlyState(enabled)
 
 	local bv = Instance.new("BodyVelocity")
 	bv.Name = "UtilityHubFlyVel"
-	bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+	bv.MaxForce = Vector3.new(1e6, 1e6, 1e6)
 	bv.Velocity = Vector3.zero
 	bv.Parent = hrp
 	flyBodyVelocity = bv
 
 	local bg = Instance.new("BodyGyro")
 	bg.Name = "UtilityHubFlyGyro"
-	bg.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+	bg.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
 	bg.P = 1e4
 	bg.D = 500
 	bg.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + getFlatLook(hrp.CFrame), Vector3.yAxis)
@@ -290,7 +465,7 @@ local function setFlyState(enabled)
 	flyBodyGyro = bg
 
 	flyConnection = runService.RenderStepped:Connect(function()
-		if not flyEnabled then return end
+		if not flyEnabled or scriptDestroyed then return end
 		local currentChar = lp.Character
 		local currentHrp = currentChar and currentChar:FindFirstChild("HumanoidRootPart")
 		local currentHum = currentChar and currentChar:FindFirstChildOfClass("Humanoid")
@@ -300,12 +475,19 @@ local function setFlyState(enabled)
 			return
 		end
 
+		if flyBodyVelocity.Parent ~= currentHrp then
+			flyBodyVelocity.Parent = currentHrp
+		end
+		if flyBodyGyro.Parent ~= currentHrp then
+			flyBodyGyro.Parent = currentHrp
+		end
+
 		pcall(function()
 			currentHum.PlatformStand = true
 		end)
 
 		local moveDir = currentHum.MoveDirection
-		local velocity = Vector3.zero
+		local moveVec = Vector3.zero
 		local flatLook = getFlatLook(cam and cam.CFrame or currentHrp.CFrame)
 
 		if moveDir.Magnitude > 0.01 then
@@ -318,31 +500,33 @@ local function setFlyState(enabled)
 
 				local forwardAmt = moveDir:Dot(flatLook)
 				local rightAmt = moveDir:Dot(flatRight)
-				local verticalAmt = 0
 
-				if not userInputService.TouchEnabled then
-					verticalAmt = cam.CFrame.LookVector.Y * forwardAmt
+				local verticalFromCam = cam.CFrame.LookVector.Y * forwardAmt
+				moveVec = ((flatLook * forwardAmt) + (flatRight * rightAmt) + Vector3.new(0, verticalFromCam, 0))
+				if moveVec.Magnitude > 1 then
+					moveVec = moveVec.Unit
 				end
-
-				velocity = ((flatLook * forwardAmt) + (flatRight * rightAmt) + Vector3.new(0, verticalAmt, 0))
-				if velocity.Magnitude > 1 then
-					velocity = velocity.Unit
-				end
-				velocity = velocity * flySpeed
 			else
-				velocity = moveDir.Unit * flySpeed
+				moveVec = moveDir.Unit
 			end
 		end
 
+		local verticalBoost = 0
 		if userInputService:IsKeyDown(Enum.KeyCode.Space) then
-			velocity += Vector3.new(0, flySpeed * 0.75, 0)
+			verticalBoost += 1
 		end
 		if userInputService:IsKeyDown(Enum.KeyCode.LeftShift) or userInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
-			velocity -= Vector3.new(0, flySpeed * 0.75, 0)
+			verticalBoost -= 1
 		end
 
-		flyBodyVelocity.Velocity = velocity
+		local finalVel = (moveVec * flySpeed) + Vector3.new(0, verticalBoost * flySpeed, 0)
+		if finalVel.Magnitude > flySpeed then
+			finalVel = finalVel.Unit * flySpeed
+		end
+
+		flyBodyVelocity.Velocity = finalVel
 		flyBodyGyro.CFrame = CFrame.lookAt(currentHrp.Position, currentHrp.Position + flatLook, Vector3.yAxis)
+		lastSafeCFrame = currentHrp.CFrame
 	end)
 end
 
@@ -502,6 +686,8 @@ local function updateAndCheckStompDodge(model)
 end
 
 local function positionForBossCombat(model)
+	if scriptDestroyed then return false end
+
 	local char = lp.Character
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -533,7 +719,7 @@ local function isPunchTool(tool)
 end
 
 local function expandPunchToolHitbox(tool)
-	if not isPunchTool(tool) then return end
+	if not isPunchTool(tool) or scriptDestroyed then return end
 	pcall(function()
 		for _, desc in ipairs(tool:GetDescendants()) do
 			if desc:IsA("BasePart") then
@@ -564,6 +750,7 @@ local function restorePunchHitboxes()
 end
 
 local function applyPunchHitboxesInContainers()
+	if scriptDestroyed then return end
 	pcall(function()
 		local char = lp.Character
 		if char then
@@ -581,6 +768,7 @@ local function applyPunchHitboxesInContainers()
 end
 
 local function equipPunchIfNeeded()
+	if scriptDestroyed then return end
 	pcall(function()
 		applyPunchHitboxesInContainers()
 		local char = lp.Character
@@ -604,8 +792,8 @@ local function equipPunchIfNeeded()
 	end)
 end
 
--- Sin ClickButton1 para no interferir ni bloquear el chat ni la UI
 local function executePunch()
+	if scriptDestroyed then return end
 	pcall(function()
 		applyPunchHitboxesInContainers()
 
@@ -655,16 +843,18 @@ local function fireGuiButtonReliable(btn)
 end
 
 local function executeRebirthAttempt()
+	if scriptDestroyed then return end
 	pcall(function()
 		local rEvents = replicatedStorage:FindFirstChild("rEvents")
 		local rebirthRemote = rEvents and (rEvents:FindFirstChild("rebirthRemote") or rEvents:FindFirstChild("rebirthEvent"))
 		if rebirthRemote then
 			if rebirthRemote:IsA("RemoteFunction") then
-				task.spawn(function()
+				trackThread(task.spawn(function()
+					if scriptDestroyed then return end
 					pcall(function()
 						rebirthRemote:InvokeServer("rebirthRequest")
 					end)
-				end)
+				end))
 				return
 			elseif rebirthRemote:IsA("RemoteEvent") then
 				rebirthRemote:FireServer("rebirthRequest")
@@ -683,43 +873,46 @@ local function executeRebirthAttempt()
 	end)
 end
 
-lp.CharacterAdded:Connect(function(newChar)
+trackConnection(lp.CharacterAdded:Connect(function(newChar)
+	if scriptDestroyed then return end
 	table.clear(expandedPunchParts)
 
 	if flyEnabled then
 		task.wait(0.25)
+		if scriptDestroyed then return end
 		setFlyState(true)
 	else
 		cleanupFlyInstances()
 	end
 
-	if not antiRecoveryEnabled then return end
+	if not antiRecoveryEnabled or scriptDestroyed then return end
 	local hrp = newChar:WaitForChild("HumanoidRootPart", 5)
 	local hum = newChar:WaitForChild("Humanoid", 5)
-	if not hrp then return end
+	if not hrp or scriptDestroyed then return end
 	task.wait(0.35)
 
-	if lastSafeCFrame and hrp.Position.Y < -40 then
+	if not scriptDestroyed and lastSafeCFrame and hrp.Position.Y < -40 then
 		local pos = lastSafeCFrame.Position
 		hrp.CFrame = CFrame.lookAt(pos, pos + getFlatLook(lastSafeCFrame), Vector3.yAxis)
 		uprightCharacter(hrp, hum)
 	end
-end)
+end))
 
 -- =====================================================================
 -- CONTROLES DE APARTADO: FAST FARM & REBIRTH (CONTROLADOR PERSONALIZABLE)
 -- =====================================================================
 repRebirthTab:AddSwitch("Auto Rebirth (Silent)", function(state)
+	if scriptDestroyed then return end
 	autoRebirthEnabled = state
 	updateRepRebirthStatus()
 	if state then
-		task.spawn(function()
-			while autoRebirthEnabled do
+		trackThread(task.spawn(function()
+			while autoRebirthEnabled and not scriptDestroyed do
 				executeRebirthAttempt()
 				task.wait(1.5)
 			end
 			updateRepRebirthStatus()
-		end)
+		end))
 	end
 end)
 
@@ -780,7 +973,7 @@ local function getActiveRepsPerSecond()
 end
 
 local function canExecuteFastRep(char, hum)
-	if not char or not hum then
+	if not char or not hum or scriptDestroyed then
 		return false
 	end
 	if flyEnabled then
@@ -790,6 +983,7 @@ local function canExecuteFastRep(char, hum)
 end
 
 local function runFastRepBurst(count)
+	if scriptDestroyed then return end
 	pcall(function()
 		local char = lp.Character
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -801,6 +995,7 @@ local function runFastRepBurst(count)
 		local muscleEvent = lp:FindFirstChild("muscleEvent")
 
 		for _ = 1, times do
+			if scriptDestroyed then return end
 			for _, child in ipairs(char:GetChildren()) do
 				if child:IsA("Tool") then
 					child:Activate()
@@ -815,6 +1010,7 @@ local function runFastRepBurst(count)
 end
 
 local function refreshFastSpeedLabel()
+	if scriptDestroyed or not fastSpeedLbl then return end
 	local activeSpeed = getActiveRepsPerSecond()
 	if controlledSpeedEnabled then
 		fastSpeedLbl.Text = "Reps/s: " .. tostring(activeSpeed) .. " (Safe Max: " .. tostring(maxAllowedSafeSpeed) .. ")"
@@ -824,6 +1020,7 @@ local function refreshFastSpeedLabel()
 end
 
 local function setCustomRepsSpeed(rawVal, autoUnlock)
+	if scriptDestroyed then return end
 	local num = tonumber(rawVal)
 	if not num then return end
 	num = math.floor(num)
@@ -838,6 +1035,7 @@ local function setCustomRepsSpeed(rawVal, autoUnlock)
 end
 
 repRebirthTab:AddSwitch("Controlled Speed (Safe 60 Max)", function(state)
+	if scriptDestroyed then return end
 	controlledSpeedEnabled = state
 	if state and repsPerSecond > maxAllowedSafeSpeed then
 		repsPerSecond = maxAllowedSafeSpeed
@@ -847,37 +1045,40 @@ repRebirthTab:AddSwitch("Controlled Speed (Safe 60 Max)", function(state)
 end)
 
 repRebirthTab:AddSwitch("Fast Rep", function(state)
+	if scriptDestroyed then return end
 	fastRepEnabled = state
 	updateRepRebirthStatus()
-	fastStatusLbl.Text = "Status: " .. (fastRepEnabled and "Active" or "Inactive")
+	if not scriptDestroyed and fastStatusLbl then
+		fastStatusLbl.Text = "Status: " .. (fastRepEnabled and "Active" or "Inactive")
+	end
 	if state then
-		task.spawn(function()
-			while fastRepEnabled do
+		trackThread(task.spawn(function()
+			while fastRepEnabled and not scriptDestroyed do
 				local activeSpeed = getActiveRepsPerSecond()
 				if activeSpeed <= 60 then
 					runFastRepBurst(1)
 					task.wait(1 / activeSpeed)
 				else
-					-- Para velocidades altas (>60 Reps/s), reparte envíos por frame sin congelar
 					local dt = runService.Heartbeat:Wait()
+					if scriptDestroyed then break end
 					local burst = math.clamp(math.floor((activeSpeed * dt) + 0.5), 1, 50)
 					runFastRepBurst(burst)
 				end
 			end
 			updateRepRebirthStatus()
-			fastStatusLbl.Text = "Status: Inactive"
-		end)
+			if not scriptDestroyed and fastStatusLbl then
+				fastStatusLbl.Text = "Status: Inactive"
+			end
+		end))
 	end
 end)
 
--- Controlador directo para escribir tu propia velocidad máxima (1 - 1000)
 pcall(function()
 	repRebirthTab:AddTextBox("Set Max Reps/s (1 - 1000)", function(txt)
 		setCustomRepsSpeed(txt, true)
 	end)
 end)
 
--- Controlador deslizante (Slider) para ajustar la velocidad al gusto
 pcall(function()
 	repRebirthTab:AddSlider("Reps/s Controller", function(val)
 		setCustomRepsSpeed(val, true)
@@ -888,17 +1089,8 @@ pcall(function()
 	})
 end)
 
--- Ajuste fino +1 / -1
-repRebirthTab:AddButton("+1 Reps/s", function()
-	setCustomRepsSpeed(getActiveRepsPerSecond() + 1, true)
-end)
-
-repRebirthTab:AddButton("-1 Reps/s", function()
-	setCustomRepsSpeed(getActiveRepsPerSecond() - 1, false)
-end)
-
-task.spawn(function()
-	while true do
+trackThread(task.spawn(function()
+	while not scriptDestroyed do
 		fastRuntimeLbl.Text = "Runtime: " .. formatFastRuntime(os.clock() - fastStartClock)
 
 		local currentStrength = getPlayerStrengthStat()
@@ -913,17 +1105,18 @@ task.spawn(function()
 		if fastRepEnabled then
 			fastStatusLbl.Text = "Status: Active"
 		else
-			fastStatusLbl.Text = "Status: Inactive"
+ 			fastStatusLbl.Text = "Status: Inactive" 
 		end
 
 		task.wait(0.4)
 	end
-end)
+end))
 
 -- =====================================================================
 -- CONTROLES DE APARTADO: AUTO BOSS (SOLO UNA OPCIÓN)
 -- =====================================================================
 bossTab:AddSwitch("Auto Boss", function(state)
+	if scriptDestroyed then return end
 	autoBossEnabled = state
 
 	if bossTpConnection then
@@ -934,7 +1127,7 @@ bossTab:AddSwitch("Auto Boss", function(state)
 	dodgeEndClock = 0
 	lastTriggeredStompKey = nil
 
-	if not state then
+	if not state or scriptDestroyed then
 		restorePunchHitboxes()
 		activeBossTarget = nil
 		setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Off")
@@ -944,8 +1137,8 @@ bossTab:AddSwitch("Auto Boss", function(state)
 	setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Scanning...")
 	equipPunchIfNeeded()
 
-	bossTpConnection = runService.Heartbeat:Connect(function()
-		if not autoBossEnabled then return end
+	bossTpConnection = trackConnection(runService.Heartbeat:Connect(function()
+		if not autoBossEnabled or scriptDestroyed then return end
 		if not activeBossTarget or not isBossAlive(activeBossTarget) then
 			activeBossTarget = findActiveBoss()
 		end
@@ -954,10 +1147,10 @@ bossTab:AddSwitch("Auto Boss", function(state)
 		else
 			activeBossTarget = nil
 		end
-	end)
+	end))
 
-	task.spawn(function()
-		while autoBossEnabled do
+	trackThread(task.spawn(function()
+		while autoBossEnabled and not scriptDestroyed do
 			local boss = findActiveBoss()
 			if boss then
 				activeBossTarget = boss
@@ -981,33 +1174,135 @@ bossTab:AddSwitch("Auto Boss", function(state)
 			task.wait(0.05)
 		end
 		setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Off")
-	end)
+	end))
 end)
 
 -- =====================================================================
--- CONTROLES DE APARTADO: SESSION / SERVER
+-- CERRAR SCRIPT (LIMPIEZA TOTAL Y DESTRUCCIÓN DE UI)
 -- =====================================================================
-sessionTab:AddLabel("Anti-AFK: Always ON")
+local function closeScriptCompletely()
+	if scriptDestroyed then return end
+	scriptDestroyed = true
+	autoQueueOnTeleportEnabled = false
+	if getgenv then
+		getgenv()._ShockHubClosed = true
+	end
 
-sessionTab:AddButton("Fly", function()
+	autoBossEnabled = false
+	autoRebirthEnabled = false
+	fastRepEnabled = false
+	autoRejoinEnabled = false
+	antiRecoveryEnabled = false
+	flyEnabled = false
+	rejoinInProgress = true
+	serverHopInProgress = true
+	activeBossTarget = nil
+
+	clearQueuedTeleportIfSupported()
+
+	if bossTpConnection then
+		pcall(function() bossTpConnection:Disconnect() end)
+		bossTpConnection = nil
+	end
+
+	for i = #activeConnections, 1, -1 do
+		local conn = activeConnections[i]
+		pcall(function()
+			if conn then conn:Disconnect() end
+		end)
+		activeConnections[i] = nil
+	end
+
+	for i = #activeThreads, 1, -1 do
+		local th = activeThreads[i]
+		pcall(function()
+			if th and coroutine.status(th) ~= "dead" then
+				task.cancel(th)
+			end
+		end)
+		activeThreads[i] = nil
+	end
+
+	cleanupFlyInstances()
+	restorePunchHitboxes()
+
+	pcall(function()
+		for gui in pairs(createdGuis) do
+			if gui and gui.Parent then
+				gui:Destroy()
+			end
+			createdGuis[gui] = nil
+		end
+	end)
+
+	pcall(function()
+		local roots = {}
+		local pg = lp:FindFirstChild("PlayerGui")
+		if pg then table.insert(roots, pg) end
+		if coreGui then table.insert(roots, coreGui) end
+
+		for _, root in ipairs(roots) do
+			for _, gui in ipairs(root:GetChildren()) do
+				if gui:IsA("ScreenGui") then
+					local hasHubTitle = false
+					for _, desc in ipairs(gui:GetDescendants()) do
+						if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and string.find(string.lower(desc.Text or ""), "boss & utility hub", 1, true) then
+							hasHubTitle = true
+							break
+						end
+					end
+					if hasHubTitle then
+						gui:Destroy()
+					end
+				end
+			end
+		end
+	end)
+
+	pcall(function()
+		if typeof(window) == "table" then
+			if typeof(window.Destroy) == "function" then
+				window:Destroy()
+			elseif typeof(window.Close) == "function" then
+				window:Close()
+			end
+		end
+	end)
+end
+
+-- =====================================================================
+-- APARTADO EXCLUSIVO: FLY + CLOSE SCRIPT
+-- =====================================================================
+flyTab:AddButton("Fly", function()
 	setFlyState(not flyEnabled)
 end)
 
-sessionTab:AddSwitch("Auto-Recovery (Respawn & Anti-Void)", function(state)
-	antiRecoveryEnabled = state
+flySpeedLabel = flyTab:AddLabel("Fly Speed: " .. tostring(flySpeed) .. " | State: OFF")
+
+pcall(function()
+	flyTab:AddTextBox("Set Fly Speed (" .. tostring(minFlySpeed) .. " - " .. tostring(maxFlySpeed) .. ")", function(txt)
+		setFlySpeed(txt)
+	end)
 end)
 
-sessionTab:AddSwitch("Auto-Rejoin", function(state)
-	autoRejoinEnabled = state
+pcall(function()
+	flyTab:AddSlider("Fly Speed Controller", function(val)
+		setFlySpeed(val)
+	end, {
+		["min"] = minFlySpeed,
+		["max"] = maxFlySpeed,
+		["readonly"] = false
+	})
 end)
 
-sessionTab:AddButton("Server Hop", function()
-	doServerHop()
+flyTab:AddButton("Close Script", function()
+	closeScriptCompletely()
 end)
 
 -- Asegurar desplazamiento activo sin alterar tamaño ni forma de las ventanas
 local function enableSmoothScrolling()
 	task.defer(function()
+		if scriptDestroyed then return end
 		pcall(function()
 			local roots = {}
 			local pg = lp:FindFirstChild("PlayerGui")
@@ -1028,16 +1323,16 @@ end
 
 enableSmoothScrolling()
 
--- Contador de vida del boss en tiempo real + Anti-Void (sin mover durante combate activo con Auto Boss)
-task.spawn(function()
-	while true do
+-- Contador de vida del boss en tiempo real + Anti-Void (sin mover durante combate activo con Auto Boss o Fly)
+trackThread(task.spawn(function()
+	while not scriptDestroyed do
 		local char = lp.Character
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+ hrp local = char y char:FindFirstChild ("HumanoidRootPart") 
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		if hrp then
 			if hrp.Position.Y >= -40 then
 				lastSafeCFrame = hrp.CFrame
-			elseif antiRecoveryEnabled and lastSafeCFrame and not autoBossEnabled then
+			elseif antiRecoveryEnabled and lastSafeCFrame and not autoBossEnabled and not flyEnabled then
 				local pos = lastSafeCFrame.Position
 				hrp.CFrame = CFrame.lookAt(pos, pos + getFlatLook(lastSafeCFrame), Vector3.yAxis)
 				uprightCharacter(hrp, hum)
@@ -1058,4 +1353,4 @@ task.spawn(function()
 
 		task.wait(0.25)
 	end
-end)
+end))
