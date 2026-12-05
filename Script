@@ -29,9 +29,10 @@ pcall(function()
 	end
 end)
 
--- Si el usuario ya cerró el script en esta sesión global, no volver a ejecutar
-if getgenv and getgenv()._ShockHubClosed then
-	return
+-- Si el usuario ejecuta el script manualmente de nuevo, se reinicia el estado de cierre
+-- para permitir abrirlo otra vez sin bloquear la ejecución manual.
+if getgenv then
+	getgenv()._ShockHubClosed = false
 end
 
 -- Variables de reconexión, server hop y recovery
@@ -182,10 +183,6 @@ local function queueScriptForNextServer()
 			queuedForTeleport = true
 		end
 	end)
-end
-
-if getgenv then
-	getgenv()._ShockHubClosed = false
 end
 
 pcall(function()
