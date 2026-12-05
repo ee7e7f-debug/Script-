@@ -29,6 +29,11 @@ pcall(function()
 	end
 end)
 
+-- Si el usuario ya cerró el script en esta sesión global, no volver a ejecutar
+if getgenv and getgenv()._ShockHubClosed then
+	return
+end
+
 -- Variables de reconexión, server hop y recovery
 local autoRejoinEnabled = false
 local antiRecoveryEnabled = true
@@ -39,6 +44,7 @@ local scriptDestroyed = false
 local activeConnections = {}
 local activeThreads = {}
 local createdGuis = {}
+local hubTrackedInstances = {}
 
 local function trackConnection(conn)
 	if conn then
@@ -54,15 +60,22 @@ local function trackThread(th)
 	return th
 end
 
+local function getGuiRoots()
+	local roots = {}
+	pcall(function()
+		local pg = lp:FindFirstChild("PlayerGui")
+		if pg then table.insert(roots, pg) end
+	end)
+	pcall(function()
+		if coreGui then table.insert(roots, coreGui) end
+	end)
+	return roots
+end
+
 local function snapshotExistingGuis()
 	local seen = {}
 	pcall(function()
-		local roots = {}
-		local pg = lp:FindFirstChild("PlayerGui")
-		if pg then table.insert(roots, pg) end
-		if coreGui then table.insert(roots, coreGui) end
-
-		for _, root in ipairs(roots) do
+		for _, root in ipairs(getGuiRoots()) do
 			for _, gui in ipairs(root:GetChildren()) do
 				if gui:IsA("ScreenGui") then
 					seen[gui] = true
@@ -75,15 +88,11 @@ end
 
 local function registerNewGuis(beforeMap)
 	pcall(function()
-		local roots = {}
-		local pg = lp:FindFirstChild("PlayerGui")
-		if pg then table.insert(roots, pg) end
-		if coreGui then table.insert(roots, coreGui) end
-
-		for _, root in ipairs(roots) do
+		for _, root in ipairs(getGuiRoots()) do
 			for _, gui in ipairs(root:GetChildren()) do
 				if gui:IsA("ScreenGui") and not beforeMap[gui] then
 					createdGuis[gui] = true
+					hubTrackedInstances[gui] = true
 				end
 			end
 		end
@@ -258,6 +267,8 @@ registerNewGuis(existingGuisBeforeLoad)
 local bossTab = window:AddTab("Auto Boss")
 local repRebirthTab = window:AddTab("Fast Farm & Rebirth")
 local flyTab = window:AddTab("Fly")
+
+registerNewGuis(existingGuisBeforeLoad)
 
 -- Variables de control (todo desactivado al iniciar)
 local autoRebirthEnabled = false
@@ -1178,16 +1189,94 @@ bossTab:AddSwitch("Auto Boss", function(state)
 end)
 
 -- =====================================================================
--- CERRAR SCRIPT (LIMPIEZA TOTAL Y DESTRUCCIÓN DE UI)
+-- CERRAR SCRIPT (APAGAR TODO, BLOQUEAR RE-EJECUCIÓN Y DESTRUIR UI)
 -- =====================================================================
+local hubKeywords = {
+	"boss & utility hub",
+	"auto boss",
+	"fast farm & rebirth",
+	"fly speed controller",
+	"reps/s controller",
+	"close script",
+	"auto rebirth (silent)",
+	"controlled speed (safe 60 max)"
+}
+
+local function purgeGuiObjectAndChildren(guiObj)
+	if not guiObj then return end
+	pcall(function()
+		if guiObj:IsA("ScreenGui") then
+			guiObj.Enabled = false
+		elseif guiObj:IsA("GuiObject") then
+			guiObj.Visible = false
+			if guiObj:IsA("GuiButton") then
+				guiObj.Active = false
+			end
+		end
+	end)
+	pcall(function()
+		guiObj:Destroy()
+	end)
+end
+
+local function destroyAllHubPanels()
+	pcall(function()
+		if typeof(window) == "table" then
+			if typeof(window.Destroy) == "function" then
+				window:Destroy()
+			elseif typeof(window.Close) == "function" then
+				window:Close()
+			end
+		end
+	end)
+
+	pcall(function()
+		for inst in pairs(hubTrackedInstances) do
+			purgeGuiObjectAndChildren(inst)
+			hubTrackedInstances[inst] = nil
+		end
+	end)
+
+	pcall(function()
+		for gui in pairs(createdGuis) do
+			purgeGuiObjectAndChildren(gui)
+			createdGuis[gui] = nil
+		end
+	end)
+
+	pcall(function()
+		for _, root in ipairs(getGuiRoots()) do
+			for _, gui in ipairs(root:GetChildren()) do
+				if gui:IsA("ScreenGui") then
+					local shouldRemove = createdGuis[gui] == true or hubTrackedInstances[gui] == true
+					if not shouldRemove then
+						for _, desc in ipairs(gui:GetDescendants()) do
+							if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
+								local lowerTxt = string.lower(desc.Text or "")
+								for _, kw in ipairs(hubKeywords) do
+									if string.find(lowerTxt, kw, 1, true) then
+										shouldRemove = true
+										break
+									end
+								end
+							end
+							if shouldRemove then break end
+						end
+					end
+					if shouldRemove then
+						purgeGuiObjectAndChildren(gui)
+					end
+				end
+			end
+		end
+	end)
+end
+
 local function closeScriptCompletely()
-	if scriptDestroyed then return end
+	-- Apagar todas las banderas de ejecución primero para detener bucles y callbacks al instante
 	scriptDestroyed = true
 	autoQueueOnTeleportEnabled = false
-	if getgenv then
-		getgenv()._ShockHubClosed = true
-	end
-
+	queuedForTeleport = false
 	autoBossEnabled = false
 	autoRebirthEnabled = false
 	fastRepEnabled = false
@@ -1197,6 +1286,10 @@ local function closeScriptCompletely()
 	rejoinInProgress = true
 	serverHopInProgress = true
 	activeBossTarget = nil
+
+	if getgenv then
+		getgenv()._ShockHubClosed = true
+	end
 
 	clearQueuedTeleportIfSupported()
 
@@ -1225,48 +1318,10 @@ local function closeScriptCompletely()
 
 	cleanupFlyInstances()
 	restorePunchHitboxes()
+	destroyAllHubPanels()
 
-	pcall(function()
-		for gui in pairs(createdGuis) do
-			if gui and gui.Parent then
-				gui:Destroy()
-			end
-			createdGuis[gui] = nil
-		end
-	end)
-
-	pcall(function()
-		local roots = {}
-		local pg = lp:FindFirstChild("PlayerGui")
-		if pg then table.insert(roots, pg) end
-		if coreGui then table.insert(roots, coreGui) end
-
-		for _, root in ipairs(roots) do
-			for _, gui in ipairs(root:GetChildren()) do
-				if gui:IsA("ScreenGui") then
-					local hasHubTitle = false
-					for _, desc in ipairs(gui:GetDescendants()) do
-						if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and string.find(string.lower(desc.Text or ""), "boss & utility hub", 1, true) then
-							hasHubTitle = true
-							break
-						end
-					end
-					if hasHubTitle then
-						gui:Destroy()
-					end
-				end
-			end
-		end
-	end)
-
-	pcall(function()
-		if typeof(window) == "table" then
-			if typeof(window.Destroy) == "function" then
-				window:Destroy()
-			elseif typeof(window.Close) == "function" then
-				window:Close()
-			end
-		end
+	task.delay(0.15, function()
+		destroyAllHubPanels()
 	end)
 end
 
@@ -1299,17 +1354,14 @@ flyTab:AddButton("Close Script", function()
 	closeScriptCompletely()
 end)
 
+registerNewGuis(existingGuisBeforeLoad)
+
 -- Asegurar desplazamiento activo sin alterar tamaño ni forma de las ventanas
 local function enableSmoothScrolling()
 	task.defer(function()
 		if scriptDestroyed then return end
 		pcall(function()
-			local roots = {}
-			local pg = lp:FindFirstChild("PlayerGui")
-			if pg then table.insert(roots, pg) end
-			if coreGui then table.insert(roots, coreGui) end
-
-			for _, root in ipairs(roots) do
+			for _, root in ipairs(getGuiRoots()) do
 				for _, desc in ipairs(root:GetDescendants()) do
 					if desc:IsA("ScrollingFrame") then
 						desc.Active = true
