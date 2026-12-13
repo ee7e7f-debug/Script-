@@ -335,7 +335,7 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables de Candy Cane Shop (reloj global en cualquier lugar + auto-compra 1x por reinicio)
+-- Variables de Candy Cane Shop (tiempo en esquina inferior derecha del hub + auto-compra 1x por reinicio)
 local SHOP_FALLBACK_SECONDS = 20 * 60
 local shopBuyAuraEnabled = false -- Sugar Star Ascension Aura
 local shopBuyTraitEnabled = false -- Festive Trait
@@ -348,6 +348,8 @@ local shopLastBoughtCycle = {
 	aura = nil,
 	trait = nil,
 }
+local hubCornerTimerBadge = nil
+local hubCornerLookupDone = false
 
 local SHOP_ITEMS = {
 	aura = {
@@ -427,7 +429,6 @@ local xmasBossStatusLabel = xmasBossTab:AddLabel("Christmas Boss: Waiting...")
 local xmasBossHpLabel = xmasBossTab:AddLabel("HP: -- / --")
 local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF")
 
-local shopTimerLabel = candyShopTab:AddLabel("Shop Timer: --:--")
 local shopItemsLabel = candyShopTab:AddLabel("Aura [OFF] | Trait [OFF]")
 
 local lastBossStatus = ""
@@ -436,8 +437,8 @@ local lastXmasBossSelected = ""
 local lastXmasBossStatus = ""
 local lastXmasBossHp = ""
 local lastRepRebirthText = ""
-local lastShopTimerText = ""
 local lastShopItemsText = ""
+local lastHubTimerText = ""
 
 local function setLabelIfChanged(labelObj, cacheKey, newText)
 	if scriptDestroyed or not labelObj then return end
@@ -471,11 +472,6 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 			lastRepRebirthText = newText
 			labelObj.Text = newText
 		end
-	elseif cacheKey == "shopTimer" then
-		if lastShopTimerText ~= newText then
-			lastShopTimerText = newText
-			labelObj.Text = newText
-		end
 	elseif cacheKey == "shopItems" then
 		if lastShopItemsText ~= newText then
 			lastShopItemsText = newText
@@ -490,18 +486,83 @@ local function formatShopDisplayClock(sec)
 	return string.format("%d:%02d", math.floor(total / 60), total % 60)
 end
 
+-- Crea o recupera la etiqueta del tiempo en la esquina inferior derecha de Boss & Utility Hub
+local function ensureHubCornerShopTimerBadge()
+	if scriptDestroyed then return nil end
+	if hubCornerTimerBadge and hubCornerTimerBadge.Parent then
+		return hubCornerTimerBadge
+	end
+	if hubCornerLookupDone then
+		return nil
+	end
+	hubCornerLookupDone = true
+
+	pcall(function()
+		for _, root in ipairs(getAllGuiRoots()) do
+			for _, desc in ipairs(root:GetDescendants()) do
+				if desc:IsA("TextLabel") and desc.Text == "Boss & Utility Hub" then
+					local cur = desc.Parent
+					local hubContainer = nil
+					while cur and cur ~= root do
+						if cur:IsA("GuiObject") and cur.AbsoluteSize.X >= 320 and cur.AbsoluteSize.Y >= 220 then
+							hubContainer = cur
+							break
+						end
+						cur = cur.Parent
+					end
+
+					if hubContainer then
+						local existing = hubContainer:FindFirstChild("HubCornerShopTimer")
+						if existing and existing:IsA("TextLabel") then
+							hubCornerTimerBadge = existing
+							hubTrackedInstances[existing] = true
+							return
+						end
+
+						local badge = Instance.new("TextLabel")
+						badge.Name = "HubCornerShopTimer"
+						badge.BackgroundTransparency = 1
+						badge.AnchorPoint = Vector2.new(1, 1)
+						badge.Position = UDim2.new(1, -12, 1, -8)
+						badge.Size = UDim2.new(0, 90, 0, 24)
+						badge.TextXAlignment = Enum.TextXAlignment.Right
+						badge.TextYAlignment = Enum.TextYAlignment.Center
+						badge.Font = Enum.Font.GothamBold
+						badge.TextSize = 15
+						badge.TextColor3 = Color3.fromRGB(120, 225, 255)
+						badge.TextStrokeTransparency = 0.25
+						badge.Text = formatShopDisplayClock(shopRemainingSeconds)
+						badge.ZIndex = (hubContainer.ZIndex or 1) + 20
+						badge.Parent = hubContainer
+
+						hubCornerTimerBadge = badge
+						hubTrackedInstances[badge] = true
+						return
+					end
+				end
+			end
+		end
+	end)
+
+	return hubCornerTimerBadge
+end
+
 local function updateShopLabels()
 	if scriptDestroyed then return end
-	setLabelIfChanged(
-		shopTimerLabel,
-		"shopTimer",
-		"Shop Timer: " .. formatShopDisplayClock(shopRemainingSeconds)
-	)
 	setLabelIfChanged(
 		shopItemsLabel,
 		"shopItems",
 		"Aura [" .. (shopBuyAuraEnabled and "ON" or "OFF") .. "] | Trait [" .. (shopBuyTraitEnabled and "ON" or "OFF") .. "]"
 	)
+
+	local badge = ensureHubCornerShopTimerBadge()
+	if badge and badge.Parent then
+		local clockStr = formatShopDisplayClock(shopRemainingSeconds)
+		if lastHubTimerText ~= clockStr then
+			lastHubTimerText = clockStr
+			badge.Text = clockStr
+		end
+	end
 end
 
 local function updateRepRebirthStatus()
@@ -538,7 +599,7 @@ local function fireGuiButtonReliable(btn)
 end
 
 -- =====================================================================
--- CANDY CANE SHOP (RELOJ GLOBAL + AUTO-COMPRA 1X POR REINICIO)
+-- CANDY CANE SHOP (TIEMPO EN ESQUINA INFERIOR DERECHA + AUTO-COMPRA 1X POR REINICIO)
 -- =====================================================================
 local cachedRestockLabel = nil
 
@@ -2160,6 +2221,7 @@ local function closeScriptCompletely()
 	serverHopInProgress = true
 	activeBossTarget = nil
 	activeXmasBossTarget = nil
+	hubCornerTimerBadge = nil
 
 	if getgenv then
 		getgenv()._ShockHubClosed = true
