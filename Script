@@ -335,21 +335,31 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables de Candy Cane Shop (reloj global en cualquier lugar + 1x por reinicio)
+-- Variables de Candy Cane Shop (reloj global en cualquier lugar + auto-compra 1x por reinicio)
 local SHOP_FALLBACK_SECONDS = 20 * 60
-local shopAutoBuyEnabled = false
 local shopBuyAuraEnabled = false -- Sugar Star Ascension Aura
 local shopBuyTraitEnabled = false -- Festive Trait
-local shopBoughtThisCycle = false
-local shopResetTriggeredThisCycle = false
 local shopRemainingSeconds = SHOP_FALLBACK_SECONDS
 local shopSyncedEndClock = nil
 local shopLastObservedSeconds = nil
 local shopSyncedOnce = false
+local shopCurrentCycleId = 1
+local shopLastBoughtCycle = {
+	aura = nil,
+	trait = nil,
+}
 
 local SHOP_ITEMS = {
-	aura = { name = "Sugar Star Ascension Aura", flag = "aura" },
-	trait = { name = "Festive Trait", flag = "trait" },
+	aura = {
+		key = "aura",
+		name = "Sugar Star Ascension Aura",
+		keywords = { "sugar star ascension aura", "sugar star", "ascension aura" },
+	},
+	trait = {
+		key = "trait",
+		name = "Festive Trait",
+		keywords = { "festive trait", "festive" },
+	},
 }
 
 local rarityRankNames = {
@@ -419,7 +429,6 @@ local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: O
 
 local shopTimerLabel = candyShopTab:AddLabel("Shop Timer: --:--")
 local shopItemsLabel = candyShopTab:AddLabel("Aura [OFF] | Trait [OFF]")
-local shopStatusLabel = candyShopTab:AddLabel("Auto Buy: OFF")
 
 local lastBossStatus = ""
 local lastBossHp = ""
@@ -429,7 +438,6 @@ local lastXmasBossHp = ""
 local lastRepRebirthText = ""
 local lastShopTimerText = ""
 local lastShopItemsText = ""
-local lastShopStatusText = ""
 
 local function setLabelIfChanged(labelObj, cacheKey, newText)
 	if scriptDestroyed or not labelObj then return end
@@ -473,11 +481,6 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 			lastShopItemsText = newText
 			labelObj.Text = newText
 		end
-	elseif cacheKey == "shopStatus" then
-		if lastShopStatusText ~= newText then
-			lastShopStatusText = newText
-			labelObj.Text = newText
-		end
 	end
 end
 
@@ -498,11 +501,6 @@ local function updateShopLabels()
 		shopItemsLabel,
 		"shopItems",
 		"Aura [" .. (shopBuyAuraEnabled and "ON" or "OFF") .. "] | Trait [" .. (shopBuyTraitEnabled and "ON" or "OFF") .. "]"
-	)
-	setLabelIfChanged(
-		shopStatusLabel,
-		"shopStatus",
-		"Auto Buy: " .. (shopAutoBuyEnabled and "ON" or "OFF")
 	)
 end
 
@@ -540,7 +538,7 @@ local function fireGuiButtonReliable(btn)
 end
 
 -- =====================================================================
--- CANDY CANE SHOP (SINCRONIZADO EN CUALQUIER LUGAR + 1X POR REINICIO)
+-- CANDY CANE SHOP (RELOJ GLOBAL + AUTO-COMPRA 1X POR REINICIO)
 -- =====================================================================
 local cachedRestockLabel = nil
 
@@ -600,20 +598,6 @@ local function parseShopTimerSeconds(txt)
 	return nil
 end
 
-local function isGuiVisibleInShop(inst, stopRoot)
-	local cur = inst
-	while cur and cur ~= stopRoot do
-		if cur:IsA("GuiObject") and not cur.Visible then
-			return false
-		end
-		if cur:IsA("ScreenGui") and not cur.Enabled then
-			return false
-		end
-		cur = cur.Parent
-	end
-	return true
-end
-
 local function readShopClockSeconds()
 	local restockLabel = getRestockTimerLabel()
 	if restockLabel then
@@ -665,6 +649,102 @@ local function readShopClockSeconds()
 	return nil
 end
 
+local function matchesShopItemText(txt, itemInfo)
+	if typeof(txt) ~= "string" or txt == "" then return false end
+	local lower = string.lower(txt)
+	for _, kw in ipairs(itemInfo.keywords) do
+		if string.find(lower, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isShopRowBlocked(row)
+	if not row then return false end
+	for _, desc in ipairs(row:GetDescendants()) do
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			local upper = string.upper(tostring(desc.Text or ""))
+			if string.find(upper, "OUT OF STOCK", 1, true)
+				or string.find(upper, "NOT IN STOCK", 1, true)
+				or string.find(upper, "SOLD OUT", 1, true)
+				or string.find(upper, "BOUGHT", 1, true)
+				or upper == "OUT" then
+				return true
+			end
+		elseif desc:IsA("GuiButton") and desc.Active == false then
+			return true
+		end
+	end
+	return false
+end
+
+local function tryBuyShopItemOnce(itemInfo)
+	if scriptDestroyed or not itemInfo then return false end
+	if shopLastBoughtCycle[itemInfo.key] == shopCurrentCycleId then
+		return false
+	end
+
+	local boughtOk = false
+	pcall(function()
+		for _, root in ipairs(getAllGuiRoots()) do
+			for _, desc in ipairs(root:GetDescendants()) do
+				if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and matchesShopItemText(desc.Text, itemInfo) then
+					local row = desc.Parent
+					for _ = 1, 6 do
+						if not row or row == root then break end
+						if isShopRowBlocked(row) then
+							return
+						end
+
+						local actionBtn = nil
+						if row:IsA("GuiButton") then
+							actionBtn = row
+						else
+							for _, child in ipairs(row:GetDescendants()) do
+								if child:IsA("GuiButton") then
+									local bTxt = string.lower(tostring(child.Text or ""))
+									if bTxt == "buy"
+										or bTxt == "purchase"
+										or string.find(bTxt, "buy", 1, true)
+										or string.find(bTxt, "upgrade", 1, true)
+										or string.find(child.Name, "Buy", 1, true) then
+										actionBtn = child
+										break
+									end
+								end
+							end
+						end
+
+						if actionBtn and actionBtn:IsA("GuiButton") and actionBtn.Active ~= false then
+							fireGuiButtonReliable(actionBtn)
+							boughtOk = true
+							shopLastBoughtCycle[itemInfo.key] = shopCurrentCycleId
+							return
+						end
+
+						row = row.Parent
+					end
+				end
+			end
+		end
+	end)
+
+	return boughtOk
+end
+
+local function runShopBuyPassForActiveItems()
+	if scriptDestroyed then return end
+	if shopBuyAuraEnabled then
+		tryBuyShopItemOnce(SHOP_ITEMS.aura)
+		task.wait(0.2)
+	end
+	if shopBuyTraitEnabled then
+		tryBuyShopItemOnce(SHOP_ITEMS.trait)
+		task.wait(0.2)
+	end
+end
+
 local function setShopTargetEnd(remainingSec, nowClock, allowNewCycleReset)
 	local now = nowClock or os.clock()
 	local clamped = math.max(0, tonumber(remainingSec) or SHOP_FALLBACK_SECONDS)
@@ -673,8 +753,14 @@ local function setShopTargetEnd(remainingSec, nowClock, allowNewCycleReset)
 	shopSyncedOnce = true
 
 	if allowNewCycleReset and shopLastObservedSeconds ~= nil and clamped > (shopLastObservedSeconds + 3) then
-		shopResetTriggeredThisCycle = false
-		shopBoughtThisCycle = false
+		shopCurrentCycleId += 1
+		shopLastBoughtCycle.aura = nil
+		shopLastBoughtCycle.trait = nil
+		trackThread(task.spawn(function()
+			task.wait(1.2)
+			if scriptDestroyed then return end
+			runShopBuyPassForActiveItems()
+		end))
 	end
 end
 
@@ -690,144 +776,6 @@ local function syncShopClockFromUI(forceUpdate)
 		setShopTargetEnd(SHOP_FALLBACK_SECONDS, now, false)
 	end
 	return false
-end
-
-local function hasStockForShopItem(itemName)
-	local pg = lp:FindFirstChild("PlayerGui")
-	if not pg then return false end
-
-	local targetLower = string.lower(itemName)
-	for _, desc in ipairs(pg:GetDescendants()) do
-		if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isGuiVisibleInShop(desc, pg) then
-			local txt = string.lower(tostring(desc.Text or ""))
-			if string.find(txt, targetLower, 1, true) then
-				local row = desc.Parent
-				for _ = 1, 5 do
-					if not row or row == pg then break end
-					for _, child in ipairs(row:GetDescendants()) do
-						if (child:IsA("TextLabel") or child:IsA("TextButton")) and isGuiVisibleInShop(child, pg) then
-							local cTxt = string.lower(tostring(child.Text or ""))
-							if string.find(cTxt, "out of stock", 1, true)
-								or string.find(cTxt, "sold out", 1, true)
-								or string.find(cTxt, "bought", 1, true) then
-								return false
-							end
-						end
-					end
-					row = row.Parent
-				end
-				return true
-			end
-		end
-	end
-
-	return false
-end
-
-local function clickShopRowBuyButton(itemName)
-	local pg = lp:FindFirstChild("PlayerGui")
-	if not pg then return false end
-
-	local targetLower = string.lower(itemName)
-	for _, desc in ipairs(pg:GetDescendants()) do
-		if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isGuiVisibleInShop(desc, pg) then
-			local txt = string.lower(tostring(desc.Text or ""))
-			if string.find(txt, targetLower, 1, true) then
-				local row = desc.Parent
-				for _ = 1, 5 do
-					if not row or row == pg then break end
-					local actionBtn = nil
-					local blocked = false
-
-					for _, child in ipairs(row:GetDescendants()) do
-						if child:IsA("GuiButton") and isGuiVisibleInShop(child, pg) then
-							local bTxt = string.lower(tostring(child.Text or ""))
-							if string.find(bTxt, "out of stock", 1, true)
-								or string.find(bTxt, "sold out", 1, true)
-								or string.find(bTxt, "bought", 1, true) then
-								blocked = true
-								break
-							end
-							if bTxt == "buy" or string.find(bTxt, "buy", 1, true) then
-								actionBtn = child
-							end
-						elseif (child:IsA("TextLabel") or child:IsA("TextButton")) and isGuiVisibleInShop(child, pg) then
-							local cTxt = string.lower(tostring(child.Text or ""))
-							if string.find(cTxt, "out of stock", 1, true)
-								or string.find(cTxt, "sold out", 1, true)
-								or string.find(cTxt, "bought", 1, true) then
-								blocked = true
-								break
-							end
-						end
-					end
-
-					if blocked then
-						return false
-					end
-
-					if actionBtn then
-						fireGuiButtonReliable(actionBtn)
-						return true
-					end
-
-					row = row.Parent
-				end
-			end
-		end
-	end
-
-	return false
-end
-
-local function getSelectedShopItems()
-	local activeList = {}
-	if shopBuyAuraEnabled then
-		table.insert(activeList, SHOP_ITEMS.aura)
-	end
-	if shopBuyTraitEnabled then
-		table.insert(activeList, SHOP_ITEMS.trait)
-	end
-	return activeList
-end
-
-local function executeShopCycleOnce()
-	if scriptDestroyed or not shopAutoBuyEnabled then return end
-	if shopBoughtThisCycle then return end
-
-	shopBoughtThisCycle = true
-
-	local activeList = getSelectedShopItems()
-	if #activeList == 0 then
-		updateShopLabels()
-		return
-	end
-
-	for _, entry in ipairs(activeList) do
-		if scriptDestroyed or not shopAutoBuyEnabled then break end
-		if hasStockForShopItem(entry.name) then
-			pcall(function()
-				clickShopRowBuyButton(entry.name)
-			end)
-		end
-		task.wait(0.2)
-	end
-
-	updateShopLabels()
-end
-
-local function onShopReset()
-	if scriptDestroyed or shopResetTriggeredThisCycle then return end
-	shopResetTriggeredThisCycle = true
-
-	trackThread(task.spawn(function()
-		task.wait(1.5)
-		if scriptDestroyed then return end
-		syncShopClockFromUI(false)
-		if shopAutoBuyEnabled then
-			executeShopCycleOnce()
-		end
-	end))
 end
 
 syncShopClockFromUI(true)
@@ -1864,19 +1812,22 @@ candyShopTab:AddSwitch("Buy Sugar Star Ascension Aura", function(state)
 	if scriptDestroyed then return end
 	shopBuyAuraEnabled = (state == true)
 	updateShopLabels()
+	if shopBuyAuraEnabled then
+		trackThread(task.spawn(function()
+			tryBuyShopItemOnce(SHOP_ITEMS.aura)
+		end))
+	end
 end)
 
 candyShopTab:AddSwitch("Buy Festive Trait", function(state)
 	if scriptDestroyed then return end
 	shopBuyTraitEnabled = (state == true)
 	updateShopLabels()
-end)
-
-candyShopTab:AddSwitch("Auto Buy on Shop Reset (1x)", function(state)
-	if scriptDestroyed then return end
-	shopAutoBuyEnabled = (state == true)
-	syncShopClockFromUI(false)
-	updateShopLabels()
+	if shopBuyTraitEnabled then
+		trackThread(task.spawn(function()
+			tryBuyShopItemOnce(SHOP_ITEMS.trait)
+		end))
+	end
 end)
 
 trackConnection(runService.Heartbeat:Connect(function()
@@ -1888,7 +1839,7 @@ trackConnection(runService.Heartbeat:Connect(function()
 		local currentLocal = shopSyncedEndClock and math.max(0, shopSyncedEndClock - now) or liveSec
 		local diff = math.abs(liveSec - currentLocal)
 
-		if not shopSyncedEndClock or liveSec > (currentLocal + 2) or diff > 3 then
+		if not shopSyncedEndClock or liveSec > (currentLocal + 3) or diff > 4 then
 			setShopTargetEnd(liveSec, now, true)
 		end
 		shopLastObservedSeconds = liveSec
@@ -1899,8 +1850,17 @@ trackConnection(runService.Heartbeat:Connect(function()
 		shopRemainingSeconds = remaining
 		updateShopLabels()
 
-		if remaining <= 0 and not shopResetTriggeredThisCycle then
-			onShopReset()
+		if remaining <= 0 then
+			shopCurrentCycleId += 1
+			shopLastBoughtCycle.aura = nil
+			shopLastBoughtCycle.trait = nil
+			setShopTargetEnd(SHOP_FALLBACK_SECONDS, now, false)
+			trackThread(task.spawn(function()
+				task.wait(1.2)
+				if scriptDestroyed then return end
+				syncShopClockFromUI(false)
+				runShopBuyPassForActiveItems()
+			end))
 		end
 	end
 end))
@@ -2091,7 +2051,6 @@ local hubKeywords = {
 	"candy cane shop",
 	"buy sugar star ascension aura",
 	"buy festive trait",
-	"auto buy on shop reset (1x)",
 	"fly speed controller",
 	"reps/s controller",
 	"close script",
@@ -2192,7 +2151,8 @@ local function closeScriptCompletely()
 	chestNoClipEnabled = false
 	autoRebirthEnabled = false
 	fastRepEnabled = false
-	shopAutoBuyEnabled = false
+	shopBuyAuraEnabled = false
+	shopBuyTraitEnabled = false
 	autoRejoinEnabled = false
 	antiRecoveryEnabled = false
 	flyEnabled = false
