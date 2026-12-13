@@ -335,7 +335,7 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables de Candy Cane Shop (sincronización continua con anclaje de reloj + 1x por reinicio)
+-- Variables de Candy Cane Shop (conteo constante por reloj real + 1x por reinicio)
 local SHOP_FALLBACK_SECONDS = 20 * 60
 local shopAutoBuyEnabled = false
 local shopBuyAuraEnabled = false -- Sugar Star Ascension Aura
@@ -538,7 +538,7 @@ local function fireGuiButtonReliable(btn)
 end
 
 -- =====================================================================
--- CANDY CANE SHOP (SINCRONIZACIÓN PERMANENTE SIN ABRIR LA TIENDA)
+-- CANDY CANE SHOP (CONTEO UNIFORME POR RELOJ REAL + 1X POR REINICIO)
 -- =====================================================================
 local function parseShopTimerMMSS(txt)
 	if typeof(txt) ~= "string" then return nil end
@@ -1837,8 +1837,8 @@ trackThread(task.spawn(function()
 				shopJustReset = true
 				anchorShopClock(liveSec, now)
 			else
-				local expectedSec = computeAnchoredRemaining(now)
-				if not shopSyncedOnce or math.abs(expectedSec - liveSec) >= 2 then
+				local currentAnchored = computeAnchoredRemaining(now)
+				if not shopSyncedOnce or math.abs(currentAnchored - liveSec) > 3 then
 					anchorShopClock(liveSec, now)
 				end
 			end
