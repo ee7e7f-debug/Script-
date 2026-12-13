@@ -335,7 +335,7 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables de Candy Cane Shop (reloj sincronizado con RestockTimer + 1x por reinicio)
+-- Variables de Candy Cane Shop (reloj global en cualquier lugar + 1x por reinicio)
 local SHOP_FALLBACK_SECONDS = 20 * 60
 local shopAutoBuyEnabled = false
 local shopBuyAuraEnabled = false -- Sugar Star Ascension Aura
@@ -481,8 +481,9 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	end
 end
 
+-- Formato M:SS con math.ceil para coincidir exacto (ej. 1:00 -> 1:00)
 local function formatShopDisplayClock(sec)
-	local total = math.max(0, math.floor(tonumber(sec) or 0))
+	local total = math.max(0, math.ceil(tonumber(sec) or 0))
 	return string.format("%d:%02d", math.floor(total / 60), total % 60)
 end
 
@@ -539,22 +540,43 @@ local function fireGuiButtonReliable(btn)
 end
 
 -- =====================================================================
--- CANDY CANE SHOP (SINCRONIZADO CON RESTOCKTIMER + 1X POR REINICIO)
+-- CANDY CANE SHOP (SINCRONIZADO EN CUALQUIER LUGAR + 1X POR REINICIO)
 -- =====================================================================
+local cachedRestockLabel = nil
+
 local function getRestockTimerLabel()
-	local pg = lp:FindFirstChild("PlayerGui")
-	if not pg then return nil end
-
-	local shopGui = pg:FindFirstChild("christmasShopGui")
-	if not shopGui then return nil end
-
-	local upgrades = shopGui:FindFirstChild("Upgrades")
-	local elements = upgrades and upgrades:FindFirstChild("Elements")
-	local timerLabel = elements and elements:FindFirstChild("RestockTimer")
-
-	if timerLabel and timerLabel:IsA("TextLabel") then
-		return timerLabel
+	if cachedRestockLabel and cachedRestockLabel.Parent then
+		return cachedRestockLabel
 	end
+
+	local roots = {}
+	for _, r in ipairs(getAllGuiRoots()) do
+		table.insert(roots, r)
+	end
+	table.insert(roots, workspace)
+
+	for _, root in ipairs(roots) do
+		local ok, found = pcall(function()
+			local shopGui = root:FindFirstChild("christmasShopGui", true)
+			if shopGui then
+				local target = shopGui:FindFirstChild("RestockTimer", true)
+				if target and (target:IsA("TextLabel") or target:IsA("TextButton")) then
+					return target
+				end
+			end
+			for _, desc in ipairs(root:GetDescendants()) do
+				if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Name == "RestockTimer" then
+					return desc
+				end
+			end
+			return nil
+		end)
+		if ok and found then
+			cachedRestockLabel = found
+			return found
+		end
+	end
+
 	return nil
 end
 
@@ -601,9 +623,8 @@ local function readShopClockSeconds()
 		end
 	end
 
-	local pg = lp:FindFirstChild("PlayerGui")
-	if pg then
-		for _, desc in ipairs(pg:GetDescendants()) do
+	for _, root in ipairs(getAllGuiRoots()) do
+		for _, desc in ipairs(root:GetDescendants()) do
 			if desc:IsA("TextLabel") or desc:IsA("TextButton") then
 				local txt = tostring(desc.Text or "")
 				local lower = string.lower(txt)
@@ -612,6 +633,27 @@ local function readShopClockSeconds()
 					or string.find(lower, "restock", 1, true)
 					or string.find(lower, "candy cane", 1, true) then
 					local sec = parseShopTimerSeconds(txt)
+					if sec ~= nil then
+						return sec
+					end
+				end
+			end
+		end
+	end
+
+	for _, container in ipairs({ replicatedStorage, workspace }) do
+		for _, desc in ipairs(container:GetDescendants()) do
+			local nLower = string.lower(desc.Name or "")
+			if string.find(nLower, "restock", 1, true)
+				or string.find(nLower, "candy", 1, true)
+				or string.find(nLower, "shop", 1, true) then
+				if desc:IsA("IntValue") or desc:IsA("NumberValue") then
+					local v = tonumber(desc.Value)
+					if v and v >= 0 and v <= (25 * 60) then
+						return v
+					end
+				elseif desc:IsA("StringValue") then
+					local sec = parseShopTimerSeconds(desc.Value)
 					if sec ~= nil then
 						return sec
 					end
@@ -1846,7 +1888,7 @@ trackConnection(runService.Heartbeat:Connect(function()
 		local currentLocal = shopSyncedEndClock and math.max(0, shopSyncedEndClock - now) or liveSec
 		local diff = math.abs(liveSec - currentLocal)
 
-		if not shopSyncedEndClock or liveSec > (currentLocal + 3) or diff > 4 then
+		if not shopSyncedEndClock or liveSec > (currentLocal + 2) or diff > 3 then
 			setShopTargetEnd(liveSec, now, true)
 		end
 		shopLastObservedSeconds = liveSec
