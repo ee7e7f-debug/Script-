@@ -481,11 +481,9 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	end
 end
 
--- Redondeo hacia arriba (ceil) para mantener el mismo segundo/minuto que "NEW ITEMS IN MM:SS"
 local function formatShopDisplayClock(sec)
-	local raw = math.max(0, tonumber(sec) or 0)
-	local total = math.ceil(raw)
-	return string.format("%02d:%02d", math.floor(total / 60), total % 60)
+	local total = math.max(0, math.floor(tonumber(sec) or 0))
+	return string.format("%d:%02d", math.floor(total / 60), total % 60)
 end
 
 local function updateShopLabels()
@@ -632,7 +630,7 @@ local function setShopTargetEnd(remainingSec, nowClock, allowNewCycleReset)
 	shopRemainingSeconds = clamped
 	shopSyncedOnce = true
 
-	if allowNewCycleReset and shopLastObservedSeconds ~= nil and clamped > (shopLastObservedSeconds + 2) then
+	if allowNewCycleReset and shopLastObservedSeconds ~= nil and clamped > (shopLastObservedSeconds + 3) then
 		shopResetTriggeredThisCycle = false
 		shopBoughtThisCycle = false
 	end
@@ -1845,8 +1843,10 @@ trackConnection(runService.Heartbeat:Connect(function()
 	local now = os.clock()
 	local liveSec = readShopClockSeconds()
 	if liveSec ~= nil then
-		local predictedEnd = now + liveSec
-		if not shopSyncedEndClock or math.abs(predictedEnd - shopSyncedEndClock) > 1.25 then
+		local currentLocal = shopSyncedEndClock and math.max(0, shopSyncedEndClock - now) or liveSec
+		local diff = math.abs(liveSec - currentLocal)
+
+		if not shopSyncedEndClock or liveSec > (currentLocal + 3) or diff > 4 then
 			setShopTargetEnd(liveSec, now, true)
 		end
 		shopLastObservedSeconds = liveSec
