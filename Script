@@ -335,7 +335,7 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables de Candy Cane Shop (sincronizado sin retroceder + 1 vez por reinicio)
+-- Variables de Candy Cane Shop (sincronización continua sin retrocesos + 1 vez por reinicio)
 local SHOP_FALLBACK_SECONDS = 20 * 60
 local shopAutoBuyEnabled = false
 local shopBuyAuraEnabled = true -- Sugar Star Ascension Aura
@@ -490,7 +490,7 @@ local function updateShopLabels()
 	setLabelIfChanged(
 		shopTimerLabel,
 		"shopTimer",
-		"Shop Timer: " .. formatMMSS(shopRemainingSeconds) .. " | Sync: " .. (shopSyncedOnce and "Shop" or "20m")
+		"Shop Timer: " .. formatMMSS(shopRemainingSeconds) .. " | Sync: " .. (shopSyncedOnce and "Live" or "20m")
 	)
 	setLabelIfChanged(
 		shopItemsLabel,
@@ -540,7 +540,7 @@ local function fireGuiButtonReliable(btn)
 end
 
 -- =====================================================================
--- CANDY CANE SHOP (SINCRONIZADO SIN RETROCESO + 1 VEZ POR REINICIO)
+-- CANDY CANE SHOP (SINCRONIZACIÓN CONSTANTE SIN RETROCESOS + 1X POR CICLO)
 -- =====================================================================
 local function parseShopTimerMMSS(txt)
 	if typeof(txt) ~= "string" then return nil end
@@ -549,7 +549,7 @@ local function parseShopTimerMMSS(txt)
 	local m, s = tonumber(mStr), tonumber(sStr)
 	if not m or not s or s >= 60 then return nil end
 	local total = (m * 60) + s
-	if total <= 0 or total > (25 * 60) then return nil end
+	if total < 0 or total > (25 * 60) then return nil end
 	return total
 end
 
@@ -580,7 +580,7 @@ local function readShopClockSeconds()
 				or string.find(lower, "restock", 1, true)
 				or string.find(lower, "candy cane shop", 1, true) then
 				local sec = parseShopTimerMMSS(txt)
-				if sec then
+				if sec ~= nil then
 					return sec
 				end
 			end
@@ -592,7 +592,7 @@ end
 
 local function syncShopClockFromUI(forceUpdate)
 	local liveSec = readShopClockSeconds()
-	if liveSec then
+	if liveSec ~= nil then
 		shopRemainingSeconds = liveSec
 		shopSyncedOnce = true
 		return true
@@ -1797,7 +1797,7 @@ shopOrderDropdown:Add("Trait First")
 candyShopTab:AddSwitch("Auto Buy on Shop Reset (1x)", function(state)
 	if scriptDestroyed then return end
 	shopAutoBuyEnabled = (state == true)
-	if shopAutoBuyEnabled and not shopSyncedOnce then
+	if shopAutoBuyEnabled then
 		syncShopClockFromUI(false)
 	end
 	updateShopLabels()
@@ -1807,7 +1807,7 @@ trackThread(task.spawn(function()
 	local lastClock = os.clock()
 	local lastSeenLiveSec = readShopClockSeconds()
 
-	if lastSeenLiveSec and not shopSyncedOnce then
+	if lastSeenLiveSec ~= nil and not shopSyncedOnce then
 		shopRemainingSeconds = lastSeenLiveSec
 		shopSyncedOnce = true
 	end
@@ -1821,26 +1821,32 @@ trackThread(task.spawn(function()
 		local liveSec = readShopClockSeconds()
 		local shopJustReset = false
 
-		if liveSec then
+		if liveSec ~= nil then
 			if not shopSyncedOnce then
 				shopRemainingSeconds = liveSec
 				shopSyncedOnce = true
 				lastSeenLiveSec = liveSec
 			else
-				if lastSeenLiveSec and lastSeenLiveSec <= 20 and liveSec > (lastSeenLiveSec + 15) then
+				-- Reinicio real cuando venía bajo (<= 25s) y subió al restockear
+				if lastSeenLiveSec and lastSeenLiveSec <= 25 and liveSec > (lastSeenLiveSec + 15) then
 					shopJustReset = true
 					shopRemainingSeconds = liveSec
+				elseif liveSec <= shopRemainingSeconds and (shopRemainingSeconds - liveSec) <= 3 then
+					-- Seguimiento constante hacia abajo sin retroceder
+					shopRemainingSeconds = liveSec
+				else
+					shopRemainingSeconds = math.max(0, shopRemainingSeconds - dt)
 				end
 				lastSeenLiveSec = liveSec
 			end
+		else
+			shopRemainingSeconds = math.max(0, shopRemainingSeconds - dt)
 		end
-
-		shopRemainingSeconds = math.max(0, shopRemainingSeconds - dt)
 
 		if shopRemainingSeconds <= 0 and not shopJustReset then
 			shopJustReset = true
 			local afterResetSec = readShopClockSeconds()
-			shopRemainingSeconds = (afterResetSec and afterResetSec > 20) and afterResetSec or SHOP_FALLBACK_SECONDS
+			shopRemainingSeconds = (afterResetSec and afterResetSec > 25) and afterResetSec or SHOP_FALLBACK_SECONDS
 			lastSeenLiveSec = afterResetSec
 		end
 
@@ -1854,7 +1860,7 @@ trackThread(task.spawn(function()
 			updateShopLabels()
 		end
 
-		task.wait(0.25)
+		task.wait(0.2)
 	end
 end))
 
