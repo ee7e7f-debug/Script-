@@ -335,14 +335,12 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables de Candy Cane Shop (sincronización continua sin retrocesos + 1 vez por reinicio)
+-- Variables de Candy Cane Shop (sincronizado con reloj de tienda + 1 vez por reinicio)
 local SHOP_FALLBACK_SECONDS = 20 * 60
 local shopAutoBuyEnabled = false
-local shopBuyAuraEnabled = true -- Sugar Star Ascension Aura
-local shopBuyTraitEnabled = true -- Festive Trait
-local shopPriorityOrder = "AURA_FIRST" -- "AURA_FIRST" o "TRAIT_FIRST"
+local shopBuyAuraEnabled = false -- Sugar Star Ascension Aura
+local shopBuyTraitEnabled = false -- Festive Trait
 local shopBoughtThisCycle = false
-local shopCycleCount = 0
 local shopRemainingSeconds = SHOP_FALLBACK_SECONDS
 local shopSyncedOnce = false
 
@@ -416,9 +414,9 @@ local xmasBossStatusLabel = xmasBossTab:AddLabel("Christmas Boss: Waiting...")
 local xmasBossHpLabel = xmasBossTab:AddLabel("HP: -- / --")
 local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF")
 
-local shopTimerLabel = candyShopTab:AddLabel("Shop Timer: --:-- | Sync: Pending")
-local shopItemsLabel = candyShopTab:AddLabel("Aura [ON] | Trait [ON] | Order: Aura First")
-local shopStatusLabel = candyShopTab:AddLabel("Auto Buy: OFF | Cycle Bought: NO")
+local shopTimerLabel = candyShopTab:AddLabel("Shop Timer: --:--")
+local shopItemsLabel = candyShopTab:AddLabel("Aura [OFF] | Trait [OFF]")
+local shopStatusLabel = candyShopTab:AddLabel("Auto Buy: OFF")
 
 local lastBossStatus = ""
 local lastBossHp = ""
@@ -490,19 +488,17 @@ local function updateShopLabels()
 	setLabelIfChanged(
 		shopTimerLabel,
 		"shopTimer",
-		"Shop Timer: " .. formatMMSS(shopRemainingSeconds) .. " | Sync: " .. (shopSyncedOnce and "Live" or "20m")
+		"Shop Timer: " .. formatMMSS(shopRemainingSeconds)
 	)
 	setLabelIfChanged(
 		shopItemsLabel,
 		"shopItems",
-		"Aura [" .. (shopBuyAuraEnabled and "ON" or "OFF") .. "] | Trait [" .. (shopBuyTraitEnabled and "ON" or "OFF")
-			.. "] | Order: " .. (shopPriorityOrder == "TRAIT_FIRST" and "Trait First" or "Aura First")
+		"Aura [" .. (shopBuyAuraEnabled and "ON" or "OFF") .. "] | Trait [" .. (shopBuyTraitEnabled and "ON" or "OFF") .. "]"
 	)
 	setLabelIfChanged(
 		shopStatusLabel,
 		"shopStatus",
 		"Auto Buy: " .. (shopAutoBuyEnabled and "ON" or "OFF")
-			.. " | Cycle Bought: " .. (shopBoughtThisCycle and "YES" or "NO")
 	)
 end
 
@@ -540,7 +536,7 @@ local function fireGuiButtonReliable(btn)
 end
 
 -- =====================================================================
--- CANDY CANE SHOP (SINCRONIZACIÓN CONSTANTE SIN RETROCESOS + 1X POR CICLO)
+-- CANDY CANE SHOP (SINCRONIZADO CON RELOJ DE TIENDA + 1 VEZ POR REINICIO)
 -- =====================================================================
 local function parseShopTimerMMSS(txt)
 	if typeof(txt) ~= "string" then return nil end
@@ -577,8 +573,7 @@ local function readShopClockSeconds()
 			local lower = string.lower(txt)
 			if string.find(lower, "new items in", 1, true)
 				or string.find(lower, "new items", 1, true)
-				or string.find(lower, "restock", 1, true)
-				or string.find(lower, "candy cane shop", 1, true) then
+				or string.find(lower, "restock", 1, true) then
 				local sec = parseShopTimerMMSS(txt)
 				if sec ~= nil then
 					return sec
@@ -691,25 +686,13 @@ local function clickShopRowBuyButton(itemName)
 	return false
 end
 
-local function isItemSwitchEnabled(flagKey)
-	if flagKey == "aura" then
-		return shopBuyAuraEnabled == true
-	elseif flagKey == "trait" then
-		return shopBuyTraitEnabled == true
-	end
-	return false
-end
-
-local function getOrderedSelectedShopItems()
-	local ordered = (shopPriorityOrder == "TRAIT_FIRST")
-		and { SHOP_ITEMS.trait, SHOP_ITEMS.aura }
-		or { SHOP_ITEMS.aura, SHOP_ITEMS.trait }
-
+local function getSelectedShopItems()
 	local activeList = {}
-	for _, entry in ipairs(ordered) do
-		if isItemSwitchEnabled(entry.flag) then
-			table.insert(activeList, entry)
-		end
+	if shopBuyAuraEnabled then
+		table.insert(activeList, SHOP_ITEMS.aura)
+	end
+	if shopBuyTraitEnabled then
+		table.insert(activeList, SHOP_ITEMS.trait)
 	end
 	return activeList
 end
@@ -719,9 +702,8 @@ local function executeShopCycleOnce()
 	if shopBoughtThisCycle then return end
 
 	shopBoughtThisCycle = true
-	shopCycleCount += 1
 
-	local activeList = getOrderedSelectedShopItems()
+	local activeList = getSelectedShopItems()
 	if #activeList == 0 then
 		updateShopLabels()
 		return
@@ -1781,19 +1763,6 @@ candyShopTab:AddSwitch("Buy Festive Trait", function(state)
 	updateShopLabels()
 end)
 
-local shopOrderDropdown = candyShopTab:AddDropdown("Priority Order", function(selectedOpt)
-	if scriptDestroyed then return end
-	if tostring(selectedOpt) == "Trait First" then
-		shopPriorityOrder = "TRAIT_FIRST"
-	else
-		shopPriorityOrder = "AURA_FIRST"
-	end
-	updateShopLabels()
-end)
-
-shopOrderDropdown:Add("Aura First")
-shopOrderDropdown:Add("Trait First")
-
 candyShopTab:AddSwitch("Auto Buy on Shop Reset (1x)", function(state)
 	if scriptDestroyed then return end
 	shopAutoBuyEnabled = (state == true)
@@ -1807,7 +1776,7 @@ trackThread(task.spawn(function()
 	local lastClock = os.clock()
 	local lastSeenLiveSec = readShopClockSeconds()
 
-	if lastSeenLiveSec ~= nil and not shopSyncedOnce then
+	if lastSeenLiveSec ~= nil then
 		shopRemainingSeconds = lastSeenLiveSec
 		shopSyncedOnce = true
 	end
@@ -1827,21 +1796,20 @@ trackThread(task.spawn(function()
 				shopSyncedOnce = true
 				lastSeenLiveSec = liveSec
 			else
-				-- Reinicio real cuando venía bajo (<= 25s) y subió al restockear
 				if lastSeenLiveSec and lastSeenLiveSec <= 25 and liveSec > (lastSeenLiveSec + 15) then
 					shopJustReset = true
 					shopRemainingSeconds = liveSec
-				elseif liveSec <= shopRemainingSeconds and (shopRemainingSeconds - liveSec) <= 3 then
-					-- Seguimiento constante hacia abajo sin retroceder
-					shopRemainingSeconds = liveSec
-				else
-					shopRemainingSeconds = math.max(0, shopRemainingSeconds - dt)
+				elseif math.abs(shopRemainingSeconds - liveSec) > 1 then
+					-- Alinea de forma constante con el reloj real de la tienda evitando saltos de 2+ segundos
+					if liveSec <= shopRemainingSeconds then
+						shopRemainingSeconds = liveSec
+					end
 				end
 				lastSeenLiveSec = liveSec
 			end
-		else
-			shopRemainingSeconds = math.max(0, shopRemainingSeconds - dt)
 		end
+
+		shopRemainingSeconds = math.max(0, shopRemainingSeconds - dt)
 
 		if shopRemainingSeconds <= 0 and not shopJustReset then
 			shopJustReset = true
