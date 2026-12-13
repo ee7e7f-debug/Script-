@@ -481,10 +481,11 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	end
 end
 
--- Formato M:SS (ej: 0:12, 5:04, 19:59) para igualar los minutos de la tienda
-local function formatShopMinutesSeconds(sec)
-	local total = math.max(0, math.floor(tonumber(sec) or 0))
-	return string.format("%d:%02d", math.floor(total / 60), total % 60)
+-- Redondeo hacia arriba (ceil) para mantener el mismo segundo/minuto que "NEW ITEMS IN MM:SS"
+local function formatShopDisplayClock(sec)
+	local raw = math.max(0, tonumber(sec) or 0)
+	local total = math.ceil(raw)
+	return string.format("%02d:%02d", math.floor(total / 60), total % 60)
 end
 
 local function updateShopLabels()
@@ -492,7 +493,7 @@ local function updateShopLabels()
 	setLabelIfChanged(
 		shopTimerLabel,
 		"shopTimer",
-		"Shop Timer: " .. formatShopMinutesSeconds(shopRemainingSeconds)
+		"Shop Timer: " .. formatShopDisplayClock(shopRemainingSeconds)
 	)
 	setLabelIfChanged(
 		shopItemsLabel,
@@ -1845,7 +1846,7 @@ trackConnection(runService.Heartbeat:Connect(function()
 	local liveSec = readShopClockSeconds()
 	if liveSec ~= nil then
 		local predictedEnd = now + liveSec
-		if not shopSyncedEndClock or math.abs(predictedEnd - shopSyncedEndClock) > 2 then
+		if not shopSyncedEndClock or math.abs(predictedEnd - shopSyncedEndClock) > 1.25 then
 			setShopTargetEnd(liveSec, now, true)
 		end
 		shopLastObservedSeconds = liveSec
