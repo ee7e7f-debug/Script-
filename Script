@@ -29,8 +29,6 @@ pcall(function()
 	end
 end)
 
--- Si el usuario ejecuta el script manualmente de nuevo, se reinicia el estado de cierre
--- para permitir abrirlo otra vez sin bloquear la ejecución manual.
 if getgenv then
 	getgenv()._ShockHubClosed = false
 end
@@ -271,7 +269,6 @@ local function doServerHop()
 	serverHopInProgress = false
 end
 
--- Listener de desconexión / error (solo actúa si Auto-Rejoin está activado)
 pcall(function()
 	trackConnection(guiService.ErrorMessageChanged:Connect(function()
 		if scriptDestroyed or not autoRejoinEnabled then return end
@@ -294,12 +291,13 @@ registerNewGuis(existingGuisBeforeLoad)
 
 -- Apartados visibles principales
 local bossTab = window:AddTab("Auto Boss")
+local xmasBossTab = window:AddTab("Christmas Boss")
 local repRebirthTab = window:AddTab("Fast Farm & Rebirth")
 local flyTab = window:AddTab("Fly")
 
 registerNewGuis(existingGuisBeforeLoad)
 
--- Variables de control (todo desactivado al iniciar)
+-- Variables de control
 local autoRebirthEnabled = false
 local fastRepEnabled = false
 local controlledSpeedEnabled = true
@@ -323,6 +321,19 @@ local lastTriggeredStompKey = nil
 local punchHitboxMultiplier = 4.5
 local expandedPunchParts = {}
 
+-- Variables de Christmas Boss + Auto Reclamo de Cofre al Derrotar + NoClip Cofres Ligero
+local xmasAutoBossEnabled = false
+local xmasAutoClaimChestEnabled = true
+local chestNoClipEnabled = true
+local xmasBossTpConnection = nil
+local activeXmasBossTarget = nil
+local lastEngagedXmasBossName = nil
+local xmasClaimingChest = false
+local xmasHeightAboveTop = 18
+local selectedChristmasBoss = "Auto (Nearest)"
+local originalChestCollideStates = {}
+local processedNoClipParts = {}
+
 local rarityRankNames = {
 	[1] = "Common Boss",
 	[2] = "Rare Boss",
@@ -344,13 +355,55 @@ local petExclusionKeywords = {
 	"viewport"
 }
 
--- Etiquetas en Auto Boss y Fast Farm
+local christmasBossNames = {
+	["cookie crusher"] = true,
+	["frostfang yeti"] = true,
+	["peppermint commander"] = true,
+	["krampus warlord"] = true,
+	["north star titan"] = true,
+}
+
+local christmasBossOptions = {
+	"Auto (Nearest)",
+	"Cookie Crusher",
+	"Frostfang Yeti",
+	"Peppermint Commander",
+	"Krampus Warlord",
+	"North Star Titan",
+}
+
+local christmasChestMarkerByBoss = {
+	["cookie crusher"] = "Chest_CookieCrate_T1_FXAttach",
+	["frostfang yeti"] = "Chest_FrostfangChest_T2_FXAttach",
+	["peppermint commander"] = "Chest_PeppermintChest_T3_FXAttach",
+	["krampus warlord"] = "Chest_KrampusStrongbox_T4_FXAttach",
+	["north star titan"] = "Chest_NorthStarVault_T5_FXAttach",
+}
+
+local chestPartKeywords = {
+	"chest",
+	"crate",
+	"vault",
+	"strongbox",
+	"gingerbreadhouse",
+	"reward",
+	"loot",
+	"drop",
+}
+
+-- Etiquetas en Auto Boss, Christmas Boss y Fast Farm
 local bossStatusLabel = bossTab:AddLabel("Boss: Waiting...")
 local bossHpLabel = bossTab:AddLabel("HP: -- / --")
+local xmasBossSelectedLabel = xmasBossTab:AddLabel("Selected Boss: Auto (Nearest)")
+local xmasBossStatusLabel = xmasBossTab:AddLabel("Christmas Boss: Waiting...")
+local xmasBossHpLabel = xmasBossTab:AddLabel("HP: -- / --")
 local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF")
 
 local lastBossStatus = ""
 local lastBossHp = ""
+local lastXmasBossSelected = ""
+local lastXmasBossStatus = ""
+local lastXmasBossHp = ""
 local lastRepRebirthText = ""
 
 local function setLabelIfChanged(labelObj, cacheKey, newText)
@@ -363,6 +416,21 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	elseif cacheKey == "bossHp" then
 		if lastBossHp ~= newText then
 			lastBossHp = newText
+			labelObj.Text = newText
+		end
+	elseif cacheKey == "xmasBossSelected" then
+		if lastXmasBossSelected ~= newText then
+			lastXmasBossSelected = newText
+			labelObj.Text = newText
+		end
+	elseif cacheKey == "xmasBossStatus" then
+		if lastXmasBossStatus ~= newText then
+			lastXmasBossStatus = newText
+			labelObj.Text = newText
+		end
+	elseif cacheKey == "xmasBossHp" then
+		if lastXmasBossHp ~= newText then
+			lastXmasBossHp = newText
 			labelObj.Text = newText
 		end
 	elseif cacheKey == "repRebirth" then
@@ -381,6 +449,69 @@ local function updateRepRebirthStatus()
 		"Rebirth: " .. (autoRebirthEnabled and "ON" or "OFF")
 			.. " | Fast Rep: " .. (fastRepEnabled and "ON" or "OFF")
 	)
+end
+
+-- =====================================================================
+-- SIN COLISIÓN EN COFRES (OPTIMIZADO SIN ESCANEO PESADO DE WORKSPACE)
+-- =====================================================================
+local function isChestRelatedName(nameStr)
+	local lower = string.lower(tostring(nameStr or ""))
+	for _, kw in ipairs(chestPartKeywords) do
+		if string.find(lower, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function setChestPartNoCollision(part)
+	if not part or not part:IsA("BasePart") then return end
+	if originalChestCollideStates[part] == nil then
+		originalChestCollideStates[part] = part.CanCollide
+	end
+	if part.CanCollide then
+		part.CanCollide = false
+	end
+	processedNoClipParts[part] = true
+end
+
+local function scanFolderForChestNoClip(rootObj, matchAnyPart)
+	if not rootObj then return end
+	for _, desc in ipairs(rootObj:GetDescendants()) do
+		if desc:IsA("BasePart") and not processedNoClipParts[desc] then
+			if matchAnyPart or isChestRelatedName(desc.Name) or (desc.Parent and isChestRelatedName(desc.Parent.Name)) then
+				setChestPartNoCollision(desc)
+			end
+		end
+	end
+end
+
+local function applyNoCollisionToChests()
+	if not chestNoClipEnabled or scriptDestroyed then return end
+	pcall(function()
+		local xmasGym = workspace:FindFirstChild("ChristmasGym")
+		if xmasGym then
+			scanFolderForChestNoClip(xmasGym:FindFirstChild("Markers"), true)
+			scanFolderForChestNoClip(xmasGym:FindFirstChild("Map"), false)
+		end
+
+		local bossChest = workspace:FindFirstChild("BossChest")
+		if bossChest then
+			scanFolderForChestNoClip(bossChest, true)
+		end
+	end)
+end
+
+local function restoreChestCollisions()
+	for part, canCollideVal in pairs(originalChestCollideStates) do
+		pcall(function()
+			if part and part.Parent and part:IsA("BasePart") then
+				part.CanCollide = canCollideVal
+			end
+		end)
+		originalChestCollideStates[part] = nil
+	end
+	table.clear(processedNoClipParts)
 end
 
 -- =====================================================================
@@ -571,11 +702,24 @@ local function setFlyState(enabled)
 end
 
 -- =====================================================================
--- DETECTOR Y COMBATE ÚNICO DE BOSS (BOSSARENA)
+-- DETECTOR, COMBATE Y COFRES DE BOSS
 -- =====================================================================
 local function isExcludedModel(model)
 	if not model then return true end
 	if players:GetPlayerFromCharacter(model) then return true end
+
+	local fullLower = string.lower(model:GetFullName() or "")
+	if string.find(fullLower, "bossarena_t", 1, true)
+		or string.find(fullLower, "leaderboard", 1, true)
+		or string.find(fullLower, "hitbox", 1, true)
+		or string.find(fullLower, "portrait", 1, true)
+		or string.find(fullLower, "healthworld", 1, true)
+		or string.find(fullLower, "healthruntime", 1, true)
+		or string.find(fullLower, "limitedmountdisplay", 1, true)
+		or string.find(fullLower, "__boss_", 1, true)
+		or string.find(fullLower, "__gingerbreadtitan_", 1, true) then
+		return true
+	end
 
 	local cur = model
 	while cur and cur ~= workspace do
@@ -665,6 +809,7 @@ local function isBossModel(model)
 	if model:GetAttribute("BossRarityIndex") ~= nil
 		or model:GetAttribute("Health") ~= nil
 		or model:GetAttribute("BossAttackKind") ~= nil
+		or model:GetAttribute("BossId") ~= nil
 		or model:FindFirstChild("Boss") ~= nil
 		or model:FindFirstChild("Health") ~= nil then
 		return true
@@ -686,6 +831,31 @@ local function isBossAlive(model)
 	return true
 end
 
+local function matchesSelectedChristmasBoss(model)
+	if not isBossAlive(model) then return false end
+	local nameLower = string.lower(model.Name or "")
+	local bossIdLower = string.lower(tostring(model:GetAttribute("BossId") or ""))
+
+	if selectedChristmasBoss ~= "Auto (Nearest)" then
+		local targetLower = string.lower(selectedChristmasBoss)
+		local targetCompact = string.gsub(targetLower, "%s+", "")
+		return nameLower == targetLower
+			or string.find(nameLower, targetLower, 1, true) ~= nil
+			or string.find(bossIdLower, targetCompact, 1, true) ~= nil
+	end
+
+	if christmasBossNames[nameLower] then
+		return true
+	end
+	for xmasName in pairs(christmasBossNames) do
+		local compact = string.gsub(xmasName, "%s+", "")
+		if string.find(nameLower, compact, 1, true) or string.find(bossIdLower, compact, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
 local function findActiveBoss()
 	local arena = workspace:FindFirstChild("Events") and workspace.Events:FindFirstChild("BossArena")
 	if not arena then return nil end
@@ -703,6 +873,155 @@ local function findActiveBoss()
 	end
 
 	return nil
+end
+
+local function findActiveChristmasBoss()
+	local origin = Vector3.zero
+	pcall(function()
+		local hrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then origin = hrp.Position end
+	end)
+
+	local bestBoss = nil
+	local bestDist = math.huge
+
+	for _, child in ipairs(workspace:GetChildren()) do
+		if child:IsA("Model") and matchesSelectedChristmasBoss(child) then
+			local part = getBossPart(child)
+			local dist = part and (part.Position - origin).Magnitude or 0
+			if dist < bestDist then
+				bestDist = dist
+				bestBoss = child
+			end
+		end
+	end
+
+	local arena = workspace:FindFirstChild("Events") and workspace.Events:FindFirstChild("BossArena")
+	if arena then
+		for _, desc in ipairs(arena:GetDescendants()) do
+			if desc:IsA("Model") and matchesSelectedChristmasBoss(desc) then
+				local part = getBossPart(desc)
+				local dist = part and (part.Position - origin).Magnitude or 0
+				if dist < bestDist then
+					bestDist = dist
+					bestBoss = desc
+				end
+			end
+		end
+	end
+
+	return bestBoss
+end
+
+local function findChristmasChestTarget(bossNameHint)
+	local markersFolder = workspace:FindFirstChild("ChristmasGym") and workspace.ChristmasGym:FindFirstChild("Markers")
+	local hintLower = string.lower(tostring(bossNameHint or ""))
+
+	if markersFolder and hintLower ~= "" then
+		local mappedName = christmasChestMarkerByBoss[hintLower]
+		if not mappedName then
+			for bKey, mName in pairs(christmasChestMarkerByBoss) do
+				if string.find(hintLower, bKey, 1, true) then
+					mappedName = mName
+					break
+				end
+			end
+		end
+		if mappedName then
+			local marker = markersFolder:FindFirstChild(mappedName, true)
+			if marker and (marker:IsA("BasePart") or marker:IsA("Model")) then
+				return marker
+			end
+		end
+	end
+
+	local origin = Vector3.zero
+	pcall(function()
+		local hrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then origin = hrp.Position end
+	end)
+
+	local bestObj = nil
+	local bestDist = math.huge
+
+	if markersFolder then
+		for _, desc in ipairs(markersFolder:GetDescendants()) do
+			if (desc:IsA("BasePart") or desc:IsA("Model")) then
+				local nLower = string.lower(desc.Name)
+				if string.find(nLower, "chest_", 1, true) or string.find(nLower, "vault", 1, true) or string.find(nLower, "strongbox", 1, true) or string.find(nLower, "crate", 1, true) then
+					local cf = desc:GetPivot()
+					local dist = (cf.Position - origin).Magnitude
+					if dist < bestDist then
+						bestDist = dist
+						bestObj = desc
+					end
+				end
+			end
+		end
+	end
+
+	local arenaChest = workspace:FindFirstChild("BossChest")
+	if not bestObj and arenaChest then
+		local dist = (arenaChest:GetPivot().Position - origin).Magnitude
+		if dist < bestDist then
+			bestObj = arenaChest
+		end
+	end
+
+	return bestObj
+end
+
+local function claimChestAtTarget(chestObj)
+	if scriptDestroyed or not chestObj or not chestObj.Parent then return end
+	if chestNoClipEnabled then
+		applyNoCollisionToChests()
+	end
+
+	local char = lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+
+	local pivotCf = chestObj:GetPivot()
+	local targetPos = pivotCf.Position + Vector3.new(0, 4, 0)
+	hrp.CFrame = CFrame.new(targetPos)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+
+	local searchRoots = {}
+	local xmasGym = workspace:FindFirstChild("ChristmasGym")
+	if xmasGym then table.insert(searchRoots, xmasGym) end
+	local bossChest = workspace:FindFirstChild("BossChest")
+	if bossChest then table.insert(searchRoots, bossChest) end
+
+	for _ = 1, 3 do
+		if scriptDestroyed or not xmasAutoBossEnabled then break end
+		pcall(function()
+			hrp.CFrame = CFrame.new(targetPos)
+			for _, rootFolder in ipairs(searchRoots) do
+				for _, desc in ipairs(rootFolder:GetDescendants()) do
+					if desc:IsA("ProximityPrompt") and desc.Enabled and typeof(fireproximityprompt) == "function" then
+						local pPos = nil
+						if desc.Parent and desc.Parent:IsA("BasePart") then
+							pPos = desc.Parent.Position
+						elseif desc.Parent and desc.Parent:IsA("Attachment") then
+							pPos = desc.Parent.WorldPosition
+						end
+						if pPos and (pPos - targetPos).Magnitude <= 35 then
+							fireproximityprompt(desc)
+						end
+					elseif desc:IsA("ClickDetector") and typeof(fireclickdetector) == "function" then
+						if desc.Parent and desc.Parent:IsA("BasePart") and (desc.Parent.Position - targetPos).Magnitude <= 35 then
+							fireclickdetector(desc)
+						end
+					elseif desc:IsA("BasePart") and (desc.Position - targetPos).Magnitude <= 25 and desc:FindFirstChildWhichIsA("TouchTransmitter") and typeof(firetouchinterest) == "function" then
+						firetouchinterest(hrp, desc, 0)
+						firetouchinterest(hrp, desc, 1)
+					end
+				end
+			end
+		end)
+		task.wait(0.25)
+	end
 end
 
 local function updateAndCheckStompDodge(model)
@@ -752,6 +1071,29 @@ local function positionForBossCombat(model)
 	end
 	lastSafeCFrame = hrp.CFrame
 	return dodgingStomp
+end
+
+local function positionAboveChristmasBoss(model)
+	if scriptDestroyed or not model or not model.Parent then return false end
+
+	local char = lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local part = getBossPart(model)
+	if not hrp or not part then return false end
+
+	local cf, size = model:GetBoundingBox()
+	local topY = cf.Position.Y + (size.Y * 0.5)
+	local targetPos = Vector3.new(cf.Position.X, topY + xmasHeightAboveTop, cf.Position.Z)
+
+	hrp.CFrame = CFrame.lookAt(targetPos, Vector3.new(cf.Position.X, cf.Position.Y, cf.Position.Z), Vector3.yAxis)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	if not flyEnabled and hum then
+		hum.PlatformStand = false
+	end
+	lastSafeCFrame = hrp.CFrame
+	return true
 end
 
 local function isPunchTool(tool)
@@ -939,7 +1281,7 @@ trackConnection(lp.CharacterAdded:Connect(function(newChar)
 end))
 
 -- =====================================================================
--- CONTROLES DE APARTADO: FAST FARM & REBIRTH (CONTROLADOR PERSONALIZABLE)
+-- CONTROLES DE APARTADO: FAST FARM & REBIRTH
 -- =====================================================================
 repRebirthTab:AddSwitch("Auto Rebirth (Silent)", function(state)
 	if scriptDestroyed then return end
@@ -1148,7 +1490,7 @@ trackThread(task.spawn(function()
 			fastStatusLbl.Text = "Status: Inactive"
 		end
 
-		task.wait(0.4)
+		task.wait(0.5)
 	end
 end))
 
@@ -1211,9 +1553,116 @@ bossTab:AddSwitch("Auto Boss", function(state)
 				setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Waiting...")
 				setLabelIfChanged(bossHpLabel, "bossHp", "HP: -- / --")
 			end
-			task.wait(0.05)
+			task.wait(0.08)
 		end
 		setLabelIfChanged(bossStatusLabel, "bossStatus", "Boss: Off")
+	end))
+end)
+
+-- =====================================================================
+-- CONTROLES DE APARTADO: CHRISTMAS BOSS (SELECTOR + AUTO CLAIM + NOCLIP)
+-- =====================================================================
+local xmasDropdown = xmasBossTab:AddDropdown("Select Christmas Boss", function(selectedOption)
+	if scriptDestroyed then return end
+	selectedChristmasBoss = tostring(selectedOption or "Auto (Nearest)")
+	activeXmasBossTarget = nil
+	setLabelIfChanged(xmasBossSelectedLabel, "xmasBossSelected", "Selected Boss: " .. selectedChristmasBoss)
+end)
+
+for _, optName in ipairs(christmasBossOptions) do
+	xmasDropdown:Add(optName)
+end
+
+xmasBossTab:AddSwitch("NoClip Boss Chests", function(state)
+	if scriptDestroyed then return end
+	chestNoClipEnabled = state
+	if state then
+		applyNoCollisionToChests()
+	else
+		restoreChestCollisions()
+	end
+end)
+
+xmasBossTab:AddSwitch("Auto Claim Boss Chest", function(state)
+	if scriptDestroyed then return end
+	xmasAutoClaimChestEnabled = state
+end)
+
+xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
+	if scriptDestroyed then return end
+	xmasAutoBossEnabled = state
+
+	if xmasBossTpConnection then
+		xmasBossTpConnection:Disconnect()
+		xmasBossTpConnection = nil
+	end
+
+	xmasClaimingChest = false
+	lastEngagedXmasBossName = nil
+
+	if not state or scriptDestroyed then
+		activeXmasBossTarget = nil
+		if not autoBossEnabled then
+			restorePunchHitboxes()
+		end
+		setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: Off")
+		return
+	end
+
+	if chestNoClipEnabled then
+		applyNoCollisionToChests()
+	end
+
+	setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: Scanning...")
+	equipPunchIfNeeded()
+
+	xmasBossTpConnection = trackConnection(runService.Heartbeat:Connect(function()
+		if not xmasAutoBossEnabled or xmasClaimingChest or scriptDestroyed then return end
+		if not activeXmasBossTarget or not matchesSelectedChristmasBoss(activeXmasBossTarget) then
+			activeXmasBossTarget = findActiveChristmasBoss()
+		end
+		if activeXmasBossTarget and matchesSelectedChristmasBoss(activeXmasBossTarget) then
+			positionAboveChristmasBoss(activeXmasBossTarget)
+		else
+			activeXmasBossTarget = nil
+		end
+	end))
+
+	trackThread(task.spawn(function()
+		while xmasAutoBossEnabled and not scriptDestroyed do
+			if xmasClaimingChest then
+				task.wait(0.15)
+				continue
+			end
+
+			local xBoss = findActiveChristmasBoss()
+			if xBoss then
+				activeXmasBossTarget = xBoss
+				lastEngagedXmasBossName = xBoss.Name
+				local _, _, hpText = readBossHP(xBoss)
+				setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: " .. hpText)
+				setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: " .. xBoss.Name .. " | Above")
+				equipPunchIfNeeded()
+				executePunch()
+			else
+				activeXmasBossTarget = nil
+				if xmasAutoClaimChestEnabled and lastEngagedXmasBossName then
+					xmasClaimingChest = true
+					local chestObj = findChristmasChestTarget(lastEngagedXmasBossName)
+					if chestObj then
+						setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Claiming Chest: " .. chestObj.Name)
+						claimChestAtTarget(chestObj)
+					end
+					lastEngagedXmasBossName = nil
+					xmasClaimingChest = false
+				else
+					setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: Waiting (" .. selectedChristmasBoss .. ")...")
+					setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: -- / --")
+				end
+			end
+			task.wait(0.08)
+		end
+		setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: Off")
 	end))
 end)
 
@@ -1223,6 +1672,10 @@ end)
 local hubKeywords = {
 	"boss & utility hub",
 	"auto boss",
+	"christmas boss",
+	"select christmas boss",
+	"noclip boss chests",
+	"auto claim boss chest",
 	"fast farm & rebirth",
 	"fly speed controller",
 	"reps/s controller",
@@ -1319,6 +1772,9 @@ local function closeScriptCompletely()
 	autoQueueOnTeleportEnabled = false
 	queuedForTeleport = false
 	autoBossEnabled = false
+	xmasAutoBossEnabled = false
+	xmasClaimingChest = false
+	chestNoClipEnabled = false
 	autoRebirthEnabled = false
 	fastRepEnabled = false
 	autoRejoinEnabled = false
@@ -1327,6 +1783,7 @@ local function closeScriptCompletely()
 	rejoinInProgress = true
 	serverHopInProgress = true
 	activeBossTarget = nil
+	activeXmasBossTarget = nil
 
 	if getgenv then
 		getgenv()._ShockHubClosed = true
@@ -1337,6 +1794,11 @@ local function closeScriptCompletely()
 	if bossTpConnection then
 		pcall(function() bossTpConnection:Disconnect() end)
 		bossTpConnection = nil
+	end
+
+	if xmasBossTpConnection then
+		pcall(function() xmasBossTpConnection:Disconnect() end)
+		xmasBossTpConnection = nil
 	end
 
 	for i = #activeConnections, 1, -1 do
@@ -1359,6 +1821,7 @@ local function closeScriptCompletely()
 
 	cleanupFlyInstances()
 	restorePunchHitboxes()
+	restoreChestCollisions()
 	destroyAllHubPanels()
 
 	task.delay(0.1, function()
@@ -1419,16 +1882,27 @@ end
 
 enableSmoothScrolling()
 
--- Contador de vida del boss en tiempo real + Anti-Void (sin mover durante combate activo con Auto Boss o Fly)
+-- NoClip inicial ligero + Contador de vida + Anti-Void
+if chestNoClipEnabled then
+	applyNoCollisionToChests()
+end
+
+local noClipRefreshCounter = 0
+
 trackThread(task.spawn(function()
 	while not scriptDestroyed do
+		noClipRefreshCounter += 1
+		if chestNoClipEnabled and (noClipRefreshCounter % 12 == 0) then
+			applyNoCollisionToChests()
+		end
+
 		local char = lp.Character
 		local hrp = char and char:FindFirstChild("HumanoidRootPart")
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		if hrp then
 			if hrp.Position.Y >= -40 then
 				lastSafeCFrame = hrp.CFrame
-			elseif antiRecoveryEnabled and lastSafeCFrame and not autoBossEnabled and not flyEnabled then
+			elseif antiRecoveryEnabled and lastSafeCFrame and not autoBossEnabled and not xmasAutoBossEnabled and not xmasClaimingChest and not flyEnabled then
 				local pos = lastSafeCFrame.Position
 				hrp.CFrame = CFrame.lookAt(pos, pos + getFlatLook(lastSafeCFrame), Vector3.yAxis)
 				uprightCharacter(hrp, hum)
@@ -1447,6 +1921,18 @@ trackThread(task.spawn(function()
 			setLabelIfChanged(bossHpLabel, "bossHp", "HP: -- / --")
 		end
 
-		task.wait(0.25)
+		local xBoss = findActiveChristmasBoss()
+		if xBoss then
+			local _, _, xHpText = readBossHP(xBoss)
+			setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: " .. xHpText)
+			if not xmasAutoBossEnabled then
+				setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: " .. xBoss.Name)
+			end
+		elseif not xmasAutoBossEnabled and not xmasClaimingChest then
+			setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: Waiting (" .. selectedChristmasBoss .. ")...")
+			setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: -- / --")
+		end
+
+		task.wait(0.5)
 	end
 end))
