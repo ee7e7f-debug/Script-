@@ -335,15 +335,16 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables de Candy Cane Shop (conteo constante por reloj real + 1x por reinicio)
+-- Variables de Candy Cane Shop (reloj sincronizado con RestockTimer + 1x por reinicio)
 local SHOP_FALLBACK_SECONDS = 20 * 60
 local shopAutoBuyEnabled = false
 local shopBuyAuraEnabled = false -- Sugar Star Ascension Aura
 local shopBuyTraitEnabled = false -- Festive Trait
 local shopBoughtThisCycle = false
+local shopResetTriggeredThisCycle = false
 local shopRemainingSeconds = SHOP_FALLBACK_SECONDS
-local shopAnchorSec = SHOP_FALLBACK_SECONDS
-local shopAnchorClock = os.clock()
+local shopSyncedEndClock = nil
+local shopLastObservedSeconds = nil
 local shopSyncedOnce = false
 
 local SHOP_ITEMS = {
@@ -480,9 +481,10 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	end
 end
 
-local function formatMMSS(sec)
+-- Formato M:SS (ej: 0:12, 5:04, 19:59) para igualar los minutos de la tienda
+local function formatShopMinutesSeconds(sec)
 	local total = math.max(0, math.floor(tonumber(sec) or 0))
-	return string.format("%02d:%02d", math.floor(total / 60), total % 60)
+	return string.format("%d:%02d", math.floor(total / 60), total % 60)
 end
 
 local function updateShopLabels()
@@ -490,7 +492,7 @@ local function updateShopLabels()
 	setLabelIfChanged(
 		shopTimerLabel,
 		"shopTimer",
-		"Shop Timer: " .. formatMMSS(shopRemainingSeconds)
+		"Shop Timer: " .. formatShopMinutesSeconds(shopRemainingSeconds)
 	)
 	setLabelIfChanged(
 		shopItemsLabel,
@@ -538,17 +540,43 @@ local function fireGuiButtonReliable(btn)
 end
 
 -- =====================================================================
--- CANDY CANE SHOP (CONTEO UNIFORME POR RELOJ REAL + 1X POR REINICIO)
+-- CANDY CANE SHOP (SINCRONIZADO CON RESTOCKTIMER + 1X POR REINICIO)
 -- =====================================================================
-local function parseShopTimerMMSS(txt)
+local function getRestockTimerLabel()
+	local pg = lp:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+
+	local shopGui = pg:FindFirstChild("christmasShopGui")
+	if not shopGui then return nil end
+
+	local upgrades = shopGui:FindFirstChild("Upgrades")
+	local elements = upgrades and upgrades:FindFirstChild("Elements")
+	local timerLabel = elements and elements:FindFirstChild("RestockTimer")
+
+	if timerLabel and timerLabel:IsA("TextLabel") then
+		return timerLabel
+	end
+	return nil
+end
+
+local function parseShopTimerSeconds(txt)
 	if typeof(txt) ~= "string" then return nil end
-	local mStr, sStr = string.match(txt, "(%d+):(%d%d)")
-	if not mStr or not sStr then return nil end
-	local m, s = tonumber(mStr), tonumber(sStr)
-	if not m or not s or s >= 60 then return nil end
-	local total = (m * 60) + s
-	if total < 0 or total > (25 * 60) then return nil end
-	return total
+	local timePart = string.match(txt, "%d+:%d+:%d+") or string.match(txt, "%d+:%d+")
+	if not timePart then return nil end
+
+	local parts = {}
+	for num in string.gmatch(timePart, "%d+") do
+		table.insert(parts, tonumber(num))
+	end
+
+	if #parts == 3 then
+		return (parts[1] * 3600) + (parts[2] * 60) + parts[3]
+	elseif #parts == 2 then
+		if parts[2] >= 60 then return nil end
+		return (parts[1] * 60) + parts[2]
+	end
+
+	return nil
 end
 
 local function isGuiVisibleInShop(inst, stopRoot)
@@ -566,6 +594,14 @@ local function isGuiVisibleInShop(inst, stopRoot)
 end
 
 local function readShopClockSeconds()
+	local restockLabel = getRestockTimerLabel()
+	if restockLabel then
+		local sec = parseShopTimerSeconds(restockLabel.Text)
+		if sec ~= nil then
+			return sec
+		end
+	end
+
 	local pg = lp:FindFirstChild("PlayerGui")
 	if pg then
 		for _, desc in ipairs(pg:GetDescendants()) do
@@ -576,37 +612,7 @@ local function readShopClockSeconds()
 					or string.find(lower, "new items", 1, true)
 					or string.find(lower, "restock", 1, true)
 					or string.find(lower, "candy cane", 1, true) then
-					local sec = parseShopTimerMMSS(txt)
-					if sec ~= nil then
-						return sec
-					end
-				end
-			end
-		end
-	end
-
-	for _, desc in ipairs(replicatedStorage:GetDescendants()) do
-		local nLower = string.lower(desc.Name or "")
-		if string.find(nLower, "candy", 1, true)
-			or string.find(nLower, "shop", 1, true)
-			or string.find(nLower, "restock", 1, true)
-			or string.find(nLower, "timer", 1, true) then
-			if desc:IsA("IntValue") or desc:IsA("NumberValue") then
-				local v = tonumber(desc.Value)
-				if v and v > 0 and v <= (25 * 60) then
-					return v
-				end
-			elseif desc:IsA("StringValue") then
-				local sec = parseShopTimerMMSS(desc.Value)
-				if sec ~= nil then
-					return sec
-				end
-			end
-			for _, attrVal in pairs(desc:GetAttributes()) do
-				if typeof(attrVal) == "number" and attrVal > 0 and attrVal <= (25 * 60) then
-					return attrVal
-				elseif typeof(attrVal) == "string" then
-					local sec = parseShopTimerMMSS(attrVal)
+					local sec = parseShopTimerSeconds(txt)
 					if sec ~= nil then
 						return sec
 					end
@@ -618,28 +624,29 @@ local function readShopClockSeconds()
 	return nil
 end
 
-local function anchorShopClock(secVal, nowClock)
-	local clamped = math.clamp(tonumber(secVal) or SHOP_FALLBACK_SECONDS, 0, 25 * 60)
-	shopAnchorSec = clamped
-	shopAnchorClock = nowClock or os.clock()
+local function setShopTargetEnd(remainingSec, nowClock, allowNewCycleReset)
+	local now = nowClock or os.clock()
+	local clamped = math.max(0, tonumber(remainingSec) or SHOP_FALLBACK_SECONDS)
+	shopSyncedEndClock = now + clamped
 	shopRemainingSeconds = clamped
 	shopSyncedOnce = true
-end
 
-local function computeAnchoredRemaining(nowClock)
-	local elapsed = math.max(0, (nowClock or os.clock()) - shopAnchorClock)
-	return math.max(0, shopAnchorSec - elapsed)
+	if allowNewCycleReset and shopLastObservedSeconds ~= nil and clamped > (shopLastObservedSeconds + 2) then
+		shopResetTriggeredThisCycle = false
+		shopBoughtThisCycle = false
+	end
 end
 
 local function syncShopClockFromUI(forceUpdate)
 	local now = os.clock()
 	local liveSec = readShopClockSeconds()
 	if liveSec ~= nil then
-		anchorShopClock(liveSec, now)
+		setShopTargetEnd(liveSec, now, true)
+		shopLastObservedSeconds = liveSec
 		return true
 	end
 	if forceUpdate and not shopSyncedOnce then
-		anchorShopClock(SHOP_FALLBACK_SECONDS, now)
+		setShopTargetEnd(SHOP_FALLBACK_SECONDS, now, false)
 	end
 	return false
 end
@@ -766,6 +773,20 @@ local function executeShopCycleOnce()
 	end
 
 	updateShopLabels()
+end
+
+local function onShopReset()
+	if scriptDestroyed or shopResetTriggeredThisCycle then return end
+	shopResetTriggeredThisCycle = true
+
+	trackThread(task.spawn(function()
+		task.wait(1.5)
+		if scriptDestroyed then return end
+		syncShopClockFromUI(false)
+		if shopAutoBuyEnabled then
+			executeShopCycleOnce()
+		end
+	end))
 end
 
 syncShopClockFromUI(true)
@@ -1284,6 +1305,7 @@ local function findChristmasChestTarget(bossNameHint)
 	if not bestObj and arenaChest then
 		local dist = (arenaChest:GetPivot().Position - origin).Magnitude
 		if dist < bestDist then
+			bestDist = dist
 			bestObj = arenaChest
 		end
 	end
@@ -1816,56 +1838,27 @@ candyShopTab:AddSwitch("Auto Buy on Shop Reset (1x)", function(state)
 	updateShopLabels()
 end)
 
-trackThread(task.spawn(function()
-	local nowInit = os.clock()
-	local initLiveSec = readShopClockSeconds()
-	if initLiveSec ~= nil then
-		anchorShopClock(initLiveSec, nowInit)
-	else
-		anchorShopClock(SHOP_FALLBACK_SECONDS, nowInit)
+trackConnection(runService.Heartbeat:Connect(function()
+	if scriptDestroyed then return end
+
+	local now = os.clock()
+	local liveSec = readShopClockSeconds()
+	if liveSec ~= nil then
+		local predictedEnd = now + liveSec
+		if not shopSyncedEndClock or math.abs(predictedEnd - shopSyncedEndClock) > 2 then
+			setShopTargetEnd(liveSec, now, true)
+		end
+		shopLastObservedSeconds = liveSec
 	end
-	local lastSeenLiveSec = initLiveSec
-	updateShopLabels()
 
-	while not scriptDestroyed do
-		local now = os.clock()
-		local liveSec = readShopClockSeconds()
-		local shopJustReset = false
+	if shopSyncedEndClock then
+		local remaining = math.max(0, shopSyncedEndClock - now)
+		shopRemainingSeconds = remaining
+		updateShopLabels()
 
-		if liveSec ~= nil then
-			if lastSeenLiveSec and lastSeenLiveSec <= 25 and liveSec > (lastSeenLiveSec + 15) then
-				shopJustReset = true
-				anchorShopClock(liveSec, now)
-			else
-				local currentAnchored = computeAnchoredRemaining(now)
-				if not shopSyncedOnce or math.abs(currentAnchored - liveSec) > 3 then
-					anchorShopClock(liveSec, now)
-				end
-			end
-			lastSeenLiveSec = liveSec
+		if remaining <= 0 and not shopResetTriggeredThisCycle then
+			onShopReset()
 		end
-
-		shopRemainingSeconds = computeAnchoredRemaining(now)
-
-		if shopRemainingSeconds <= 0 and not shopJustReset then
-			shopJustReset = true
-			local afterResetSec = readShopClockSeconds()
-			local nextSec = (afterResetSec and afterResetSec > 25) and afterResetSec or SHOP_FALLBACK_SECONDS
-			anchorShopClock(nextSec, now)
-			lastSeenLiveSec = afterResetSec
-		end
-
-		if shopJustReset then
-			shopBoughtThisCycle = false
-			updateShopLabels()
-			if shopAutoBuyEnabled then
-				executeShopCycleOnce()
-			end
-		else
-			updateShopLabels()
-		end
-
-		task.wait(0.2)
 	end
 end))
 
