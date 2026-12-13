@@ -334,15 +334,17 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables del contador sincronizado de 20 min para Candy Cane Shop
+-- Variables del contador sincronizado y auto-compra de Candy Cane Shop
 local CANDY_SHOP_CYCLE_SECONDS = 1200 -- 20 minutos
 local topBarTimerLabel = nil
 local topBarSearched = false
-local cachedShopTimerLabel = nil
-local lastShopTimerScanClock = 0
-local syncedShopSeconds = nil
-local lastShopSyncClock = nil
-local lastObservedShopText = nil
+local anchorShopSeconds = nil
+local anchorShopClock = nil
+local lastReadShopSeconds = nil
+local previousRemainingShopSeconds = nil
+local autoBuyCandyShopEnabled = false
+local pendingRestockBuyWindow = false
+local autoBuyBusy = false
 
 local rarityRankNames = {
 	[1] = "Common Boss",
@@ -401,10 +403,16 @@ local chestPartKeywords = {
 	"drop",
 }
 
+local targetCandyShopRows = {
+	"FestiveTrait",
+	"SugarStarAscensionAura",
+}
+
 -- Etiquetas en Auto Boss, Christmas Boss y Fast Farm
 local bossStatusLabel = bossTab:AddLabel("Boss: Waiting...")
 local bossHpLabel = bossTab:AddLabel("HP: -- / --")
 local candyShopTimerLabel = xmasBossTab:AddLabel("Candy Cane Shop Reset: --:--")
+local candyShopAutoBuyStatusLabel = xmasBossTab:AddLabel("Candy Auto Buy: OFF (FestiveTrait + SugarStarAscensionAura)")
 local xmasBossSelectedLabel = xmasBossTab:AddLabel("Selected Boss: Auto (Nearest)")
 local xmasBossStatusLabel = xmasBossTab:AddLabel("Christmas Boss: Waiting...")
 local xmasBossHpLabel = xmasBossTab:AddLabel("HP: -- / --")
@@ -413,6 +421,7 @@ local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: O
 local lastBossStatus = ""
 local lastBossHp = ""
 local lastCandyShopTimerText = ""
+local lastCandyAutoBuyStatusText = ""
 local lastXmasBossSelected = ""
 local lastXmasBossStatus = ""
 local lastXmasBossHp = ""
@@ -434,6 +443,11 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	elseif cacheKey == "candyShopTimer" then
 		if lastCandyShopTimerText ~= newText then
 			lastCandyShopTimerText = newText
+			labelObj.Text = newText
+		end
+	elseif cacheKey == "candyAutoBuyStatus" then
+		if lastCandyAutoBuyStatusText ~= newText then
+			lastCandyAutoBuyStatusText = newText
 			labelObj.Text = newText
 		end
 	elseif cacheKey == "xmasBossSelected" then
@@ -478,11 +492,11 @@ local function updateRepRebirthStatus()
 end
 
 -- =====================================================================
--- CONTADOR SINCRONIZADO DE 20 MINUTOS PARA CANDY CANE SHOP
+-- CONTADOR SINCRONIZADO Y AUTO-COMPRA DE CANDY CANE SHOP
 -- =====================================================================
 local function formatSecondsToMMSS(sec)
 	if typeof(sec) ~= "number" or sec < 0 then return "--:--" end
-	local clamped = math.max(0, math.floor(sec))
+	local clamped = math.max(0, math.floor(sec + 0.5))
 	local mins = math.floor(clamped / 60)
 	local secs = clamped % 60
 	return string.format("%02d:%02d", mins, secs)
@@ -501,73 +515,32 @@ local function parseTimerToSeconds(text)
 	return nil
 end
 
-local function isShopCountdownText(txt)
-	if typeof(txt) ~= "string" then return false end
-	local upper = string.upper(txt)
-	return string.find(upper, "NEW ITEMS IN", 1, true) ~= nil
-		or string.find(upper, "CANDY CANE", 1, true) ~= nil
-		or string.find(upper, "RESTOCK", 1, true) ~= nil
+local function getChristmasShopGui()
+	local pg = lp:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+	return pg:FindFirstChild("christmasShopGui")
 end
 
-local function extractShopSecondsFromGuiObject(obj)
-	if not obj then return nil, nil end
-	if obj:IsA("TextLabel") or obj:IsA("TextButton") then
-		local sec = parseTimerToSeconds(obj.Text)
-		if sec and sec >= 0 and sec <= CANDY_SHOP_CYCLE_SECONDS then
-			return sec, tostring(obj.Text)
-		end
-	end
-
-	local parent = obj.Parent
-	if parent then
-		for _, desc in ipairs(parent:GetDescendants()) do
-			if desc ~= obj and (desc:IsA("TextLabel") or desc:IsA("TextButton")) then
-				local sec = parseTimerToSeconds(desc.Text)
-				if sec and sec >= 0 and sec <= CANDY_SHOP_CYCLE_SECONDS then
-					return sec, tostring(desc.Text)
-				end
-			end
-		end
-	end
-
-	return nil, nil
-end
-
-local function findCandyShopLiveReading()
-	if scriptDestroyed then return nil, nil end
-	local foundSec, foundRaw = nil, nil
+local function findCandyShopLiveSeconds()
+	if scriptDestroyed then return nil end
+	local foundSec = nil
 
 	pcall(function()
-		if cachedShopTimerLabel and cachedShopTimerLabel.Parent then
-			local sec, rawTxt = extractShopSecondsFromGuiObject(cachedShopTimerLabel)
-			if sec ~= nil then
-				foundSec, foundRaw = sec, rawTxt
-				return
-			end
-			cachedShopTimerLabel = nil
-		end
+		local shopGui = getChristmasShopGui()
+		local timerLbl = shopGui
+			and shopGui:FindFirstChild("Upgrades")
+			and shopGui.Upgrades:FindFirstChild("Elements")
+			and shopGui.Upgrades.Elements:FindFirstChild("RestockTimer")
 
-		local now = os.clock()
-		if (now - lastShopTimerScanClock) < 1 then
-			return
-		end
-		lastShopTimerScanClock = now
-
-		for _, root in ipairs(getGuiRoots()) do
-			for _, desc in ipairs(root:GetDescendants()) do
-				if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isShopCountdownText(desc.Text) then
-					local sec, rawTxt = extractShopSecondsFromGuiObject(desc)
-					if sec ~= nil then
-						cachedShopTimerLabel = desc
-						foundSec, foundRaw = sec, rawTxt
-						return
-					end
-				end
+		if timerLbl and (timerLbl:IsA("TextLabel") or timerLbl:IsA("TextButton")) then
+			local sec = parseTimerToSeconds(timerLbl.Text)
+			if sec and sec >= 0 and sec <= CANDY_SHOP_CYCLE_SECONDS then
+				foundSec = sec
 			end
 		end
 	end)
 
-	return foundSec, foundRaw
+	return foundSec
 end
 
 local function getServerTwentyMinRemainingSeconds()
@@ -585,39 +558,179 @@ local function getServerTwentyMinRemainingSeconds()
 	return nil
 end
 
-local function getCandyShopRemainingSeconds()
-	local rawSec, rawTxt = findCandyShopLiveReading()
-	local now = os.clock()
-
-	if rawSec ~= nil and rawTxt ~= nil and rawTxt ~= lastObservedShopText then
-		lastObservedShopText = rawTxt
-		syncedShopSeconds = rawSec
-		lastShopSyncClock = now
-		return rawSec
+local function fireGuiButtonReliable(btn)
+	if not btn or not btn:IsA("GuiButton") then return end
+	if typeof(firesignal) == "function" then
+		pcall(function() firesignal(btn.MouseButton1Down) end)
+		pcall(function() firesignal(btn.MouseButton1Click) end)
+		pcall(function() firesignal(btn.Activated) end)
 	end
-
-	if syncedShopSeconds ~= nil and lastShopSyncClock ~= nil then
-		local elapsed = math.max(0, now - lastShopSyncClock)
-		local remaining = syncedShopSeconds - elapsed
-		if remaining <= 0 then
-			local overflow = math.abs(remaining) % CANDY_SHOP_CYCLE_SECONDS
-			remaining = CANDY_SHOP_CYCLE_SECONDS - overflow
-			syncedShopSeconds = remaining
-			lastShopSyncClock = now
+	if typeof(getconnections) == "function" then
+		for _, signal in ipairs({ btn.MouseButton1Down, btn.MouseButton1Click, btn.Activated }) do
+			pcall(function()
+				for _, conn in ipairs(getconnections(signal)) do
+					if conn.Function then
+						pcall(conn.Function)
+					end
+				end
+			end)
 		end
-		return remaining
+	end
+end
+
+local function tryClickShopRowUpgradeButton(rowObj)
+	if not rowObj then return false end
+	local upgradeBtn = rowObj:FindFirstChild("UpgradeButton")
+	if not upgradeBtn then return false end
+
+	local isOutOfStock = false
+	for _, desc in ipairs(upgradeBtn:GetDescendants()) do
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			local upper = string.upper(tostring(desc.Text or ""))
+			if string.find(upper, "OUT OF STOCK", 1, true) then
+				isOutOfStock = true
+				break
+			end
+		end
+	end
+	if isOutOfStock then
+		return false
 	end
 
-	local serverRemaining = getServerTwentyMinRemainingSeconds()
-	if serverRemaining ~= nil then
-		syncedShopSeconds = serverRemaining
-		lastShopSyncClock = now
-		return serverRemaining
+	local clickedAny = false
+	if upgradeBtn:IsA("GuiButton") and upgradeBtn.Active and upgradeBtn.Visible then
+		fireGuiButtonReliable(upgradeBtn)
+		clickedAny = true
 	end
 
-	syncedShopSeconds = CANDY_SHOP_CYCLE_SECONDS
-	lastShopSyncClock = now
-	return CANDY_SHOP_CYCLE_SECONDS
+	for _, desc in ipairs(upgradeBtn:GetDescendants()) do
+		if desc:IsA("GuiButton") and desc.Active and desc.Visible then
+			fireGuiButtonReliable(desc)
+			clickedAny = true
+		end
+	end
+
+	return clickedAny
+end
+
+local function executeCandyShopAutoBuy(reasonText)
+	if scriptDestroyed or autoBuyBusy then return end
+	autoBuyBusy = true
+
+	pcall(function()
+		setLabelIfChanged(
+			candyShopAutoBuyStatusLabel,
+			"candyAutoBuyStatus",
+			"Candy Auto Buy: Buying (" .. tostring(reasonText or "Reset") .. ")..."
+		)
+
+		local shopGui = getChristmasShopGui()
+		local rowsFolder = shopGui
+			and shopGui:FindFirstChild("Upgrades")
+			and shopGui.Upgrades:FindFirstChild("Rows")
+
+		if not rowsFolder then
+			setLabelIfChanged(
+				candyShopAutoBuyStatusLabel,
+				"candyAutoBuyStatus",
+				"Candy Auto Buy: ON (Waiting Shop UI)"
+			)
+			return
+		end
+
+		local boughtNames = {}
+		for attempt = 1, 3 do
+			if scriptDestroyed or not autoBuyCandyShopEnabled then break end
+			for _, rowName in ipairs(targetCandyShopRows) do
+				local rowObj = rowsFolder:FindFirstChild(rowName)
+				if rowObj and tryClickShopRowUpgradeButton(rowObj) then
+					boughtNames[rowName] = true
+				end
+			end
+			task.wait(0.2)
+		end
+
+		local summaryList = {}
+		for k in pairs(boughtNames) do
+			table.insert(summaryList, k)
+		end
+
+		if #summaryList > 0 then
+			setLabelIfChanged(
+				candyShopAutoBuyStatusLabel,
+				"candyAutoBuyStatus",
+				"Candy Auto Buy: Triggered (" .. table.concat(summaryList, ", ") .. ")"
+			)
+		else
+			setLabelIfChanged(
+				candyShopAutoBuyStatusLabel,
+				"candyAutoBuyStatus",
+				"Candy Auto Buy: ON (No Stock / Checked)"
+			)
+		end
+	end)
+
+	autoBuyBusy = false
+end
+
+local function getCandyShopRemainingSeconds()
+	local liveSec = findCandyShopLiveSeconds()
+	local now = os.clock()
+	local currentRemaining = nil
+
+	if liveSec ~= nil and liveSec ~= lastReadShopSeconds then
+		lastReadShopSeconds = liveSec
+		anchorShopSeconds = liveSec
+		anchorShopClock = now
+		currentRemaining = liveSec
+	elseif anchorShopSeconds ~= nil and anchorShopClock ~= nil then
+		local elapsed = math.max(0, now - anchorShopClock)
+		local remaining = anchorShopSeconds - elapsed
+		if remaining <= 0 then
+			local serverSec = getServerTwentyMinRemainingSeconds()
+			if serverSec ~= nil then
+				anchorShopSeconds = serverSec
+				anchorShopClock = now
+				lastReadShopSeconds = nil
+				currentRemaining = serverSec
+			else
+				anchorShopSeconds = CANDY_SHOP_CYCLE_SECONDS
+				anchorShopClock = now
+				lastReadShopSeconds = nil
+				currentRemaining = CANDY_SHOP_CYCLE_SECONDS
+			end
+		else
+			currentRemaining = remaining
+		end
+	else
+		local serverRemaining = getServerTwentyMinRemainingSeconds()
+		if serverRemaining ~= nil then
+			anchorShopSeconds = serverRemaining
+			anchorShopClock = now
+			currentRemaining = serverRemaining
+		else
+			anchorShopSeconds = CANDY_SHOP_CYCLE_SECONDS
+			anchorShopClock = now
+			currentRemaining = CANDY_SHOP_CYCLE_SECONDS
+		end
+	end
+
+	-- Detectar reinicio del contador (salto hacia arriba al restockear o vuelta de ciclo)
+	if previousRemainingShopSeconds ~= nil and currentRemaining ~= nil then
+		if currentRemaining > (previousRemainingShopSeconds + 2) then
+			pendingRestockBuyWindow = true
+		end
+	end
+	previousRemainingShopSeconds = currentRemaining
+
+	if autoBuyCandyShopEnabled and pendingRestockBuyWindow and not autoBuyBusy then
+		pendingRestockBuyWindow = false
+		trackThread(task.spawn(function()
+			executeCandyShopAutoBuy("Restock")
+		end))
+	end
+
+	return currentRemaining
 end
 
 local function ensureTopBarTimerLabel()
@@ -1434,26 +1547,6 @@ end
 -- =====================================================================
 -- REBIRTH SILENCIOSO
 -- =====================================================================
-local function fireGuiButtonReliable(btn)
-	if not btn or not btn:IsA("GuiButton") then return end
-	if typeof(firesignal) == "function" then
-		pcall(function() firesignal(btn.MouseButton1Down) end)
-		pcall(function() firesignal(btn.MouseButton1Click) end)
-		pcall(function() firesignal(btn.Activated) end)
-	end
-	if typeof(getconnections) == "function" then
-		for _, signal in ipairs({ btn.MouseButton1Down, btn.MouseButton1Click, btn.Activated }) do
-			pcall(function()
-				for _, conn in ipairs(getconnections(signal)) do
-					if conn.Function then
-						pcall(conn.Function)
-					end
-				end
-			end)
-		end
-	end
-end
-
 local function executeRebirthAttempt()
 	if scriptDestroyed then return end
 	pcall(function()
@@ -1790,7 +1883,7 @@ bossTab:AddSwitch("Auto Boss", function(state)
 end)
 
 -- =====================================================================
--- CONTROLES DE APARTADO: CHRISTMAS BOSS (SELECTOR + AUTO CLAIM + NOCLIP)
+-- CONTROLES DE APARTADO: CHRISTMAS BOSS (SELECTOR + AUTO CLAIM + NOCLIP + AUTO BUY)
 -- =====================================================================
 local xmasDropdown = xmasBossTab:AddDropdown("Select Christmas Boss", function(selectedOption)
 	if scriptDestroyed then return end
@@ -1802,6 +1895,21 @@ end)
 for _, optName in ipairs(christmasBossOptions) do
 	xmasDropdown:Add(optName)
 end
+
+xmasBossTab:AddSwitch("Auto Buy FestiveTrait & SugarStarAura", function(state)
+	if scriptDestroyed then return end
+	autoBuyCandyShopEnabled = state
+	pendingRestockBuyWindow = false
+
+	if state then
+		setLabelIfChanged(candyShopAutoBuyStatusLabel, "candyAutoBuyStatus", "Candy Auto Buy: ON (Waiting Next Reset)")
+		trackThread(task.spawn(function()
+			executeCandyShopAutoBuy("Enabled")
+		end))
+	else
+		setLabelIfChanged(candyShopAutoBuyStatusLabel, "candyAutoBuyStatus", "Candy Auto Buy: OFF")
+	end
+end)
 
 xmasBossTab:AddSwitch("NoClip Boss Chests", function(state)
 	if scriptDestroyed then return end
@@ -1904,6 +2012,8 @@ local hubKeywords = {
 	"auto boss",
 	"christmas boss",
 	"candy cane shop reset",
+	"candy auto buy",
+	"auto buy festivtrait & sugarstaraura",
 	"select christmas boss",
 	"noclip boss chests",
 	"auto claim boss chest",
@@ -2006,6 +2116,8 @@ local function closeScriptCompletely()
 	xmasAutoBossEnabled = false
 	xmasClaimingChest = false
 	chestNoClipEnabled = false
+	autoBuyCandyShopEnabled = false
+	pendingRestockBuyWindow = false
 	autoRebirthEnabled = false
 	fastRepEnabled = false
 	autoRejoinEnabled = false
@@ -2016,7 +2128,6 @@ local function closeScriptCompletely()
 	activeBossTarget = nil
 	activeXmasBossTarget = nil
 	topBarTimerLabel = nil
-	cachedShopTimerLabel = nil
 
 	if getgenv then
 		getgenv()._ShockHubClosed = true
@@ -2129,7 +2240,7 @@ trackThread(task.spawn(function()
 		updateCandyShopTimerUI()
 
 		noClipRefreshCounter += 1
-		if chestNoClipEnabled and (noClipRefreshCounter % 12 == 0) then
+		if chestNoClipEnabled and (noClipRefreshCounter % 30 == 0) then
 			applyNoCollisionToChests()
 		end
 
@@ -2170,6 +2281,6 @@ trackThread(task.spawn(function()
 			setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: -- / --")
 		end
 
-		task.wait(0.5)
+		task.wait(0.2)
 	end
 end))
