@@ -335,13 +335,15 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables de Candy Cane Shop (sincronización constante con reloj de tienda + 1 vez por reinicio)
+-- Variables de Candy Cane Shop (sincronización continua con anclaje de reloj + 1x por reinicio)
 local SHOP_FALLBACK_SECONDS = 20 * 60
 local shopAutoBuyEnabled = false
 local shopBuyAuraEnabled = false -- Sugar Star Ascension Aura
 local shopBuyTraitEnabled = false -- Festive Trait
 local shopBoughtThisCycle = false
 local shopRemainingSeconds = SHOP_FALLBACK_SECONDS
+local shopAnchorSec = SHOP_FALLBACK_SECONDS
+local shopAnchorClock = os.clock()
 local shopSyncedOnce = false
 
 local SHOP_ITEMS = {
@@ -536,7 +538,7 @@ local function fireGuiButtonReliable(btn)
 end
 
 -- =====================================================================
--- CANDY CANE SHOP (SINCRONIZACIÓN CONSTANTE + 1 VEZ POR REINICIO)
+-- CANDY CANE SHOP (SINCRONIZACIÓN PERMANENTE SIN ABRIR LA TIENDA)
 -- =====================================================================
 local function parseShopTimerMMSS(txt)
 	if typeof(txt) ~= "string" then return nil end
@@ -565,18 +567,49 @@ end
 
 local function readShopClockSeconds()
 	local pg = lp:FindFirstChild("PlayerGui")
-	if not pg then return nil end
+	if pg then
+		for _, desc in ipairs(pg:GetDescendants()) do
+			if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+				local txt = tostring(desc.Text or "")
+				local lower = string.lower(txt)
+				if string.find(lower, "new items in", 1, true)
+					or string.find(lower, "new items", 1, true)
+					or string.find(lower, "restock", 1, true)
+					or string.find(lower, "candy cane", 1, true) then
+					local sec = parseShopTimerMMSS(txt)
+					if sec ~= nil then
+						return sec
+					end
+				end
+			end
+		end
+	end
 
-	for _, desc in ipairs(pg:GetDescendants()) do
-		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
-			local txt = tostring(desc.Text or "")
-			local lower = string.lower(txt)
-			if string.find(lower, "new items in", 1, true)
-				or string.find(lower, "new items", 1, true)
-				or string.find(lower, "restock", 1, true) then
-				local sec = parseShopTimerMMSS(txt)
+	for _, desc in ipairs(replicatedStorage:GetDescendants()) do
+		local nLower = string.lower(desc.Name or "")
+		if string.find(nLower, "candy", 1, true)
+			or string.find(nLower, "shop", 1, true)
+			or string.find(nLower, "restock", 1, true)
+			or string.find(nLower, "timer", 1, true) then
+			if desc:IsA("IntValue") or desc:IsA("NumberValue") then
+				local v = tonumber(desc.Value)
+				if v and v > 0 and v <= (25 * 60) then
+					return v
+				end
+			elseif desc:IsA("StringValue") then
+				local sec = parseShopTimerMMSS(desc.Value)
 				if sec ~= nil then
 					return sec
+				end
+			end
+			for _, attrVal in pairs(desc:GetAttributes()) do
+				if typeof(attrVal) == "number" and attrVal > 0 and attrVal <= (25 * 60) then
+					return attrVal
+				elseif typeof(attrVal) == "string" then
+					local sec = parseShopTimerMMSS(attrVal)
+					if sec ~= nil then
+						return sec
+					end
 				end
 			end
 		end
@@ -585,15 +618,28 @@ local function readShopClockSeconds()
 	return nil
 end
 
+local function anchorShopClock(secVal, nowClock)
+	local clamped = math.clamp(tonumber(secVal) or SHOP_FALLBACK_SECONDS, 0, 25 * 60)
+	shopAnchorSec = clamped
+	shopAnchorClock = nowClock or os.clock()
+	shopRemainingSeconds = clamped
+	shopSyncedOnce = true
+end
+
+local function computeAnchoredRemaining(nowClock)
+	local elapsed = math.max(0, (nowClock or os.clock()) - shopAnchorClock)
+	return math.max(0, shopAnchorSec - elapsed)
+end
+
 local function syncShopClockFromUI(forceUpdate)
+	local now = os.clock()
 	local liveSec = readShopClockSeconds()
 	if liveSec ~= nil then
-		shopRemainingSeconds = liveSec
-		shopSyncedOnce = true
+		anchorShopClock(liveSec, now)
 		return true
 	end
 	if forceUpdate and not shopSyncedOnce then
-		shopRemainingSeconds = SHOP_FALLBACK_SECONDS
+		anchorShopClock(SHOP_FALLBACK_SECONDS, now)
 	end
 	return false
 end
@@ -1771,49 +1817,41 @@ candyShopTab:AddSwitch("Auto Buy on Shop Reset (1x)", function(state)
 end)
 
 trackThread(task.spawn(function()
-	local lastClock = os.clock()
-	local lastSeenLiveSec = readShopClockSeconds()
-
-	if lastSeenLiveSec ~= nil then
-		shopRemainingSeconds = lastSeenLiveSec
-		shopSyncedOnce = true
+	local nowInit = os.clock()
+	local initLiveSec = readShopClockSeconds()
+	if initLiveSec ~= nil then
+		anchorShopClock(initLiveSec, nowInit)
+	else
+		anchorShopClock(SHOP_FALLBACK_SECONDS, nowInit)
 	end
+	local lastSeenLiveSec = initLiveSec
 	updateShopLabels()
 
 	while not scriptDestroyed do
 		local now = os.clock()
-		local dt = math.clamp(now - lastClock, 0.05, 1)
-		lastClock = now
-
 		local liveSec = readShopClockSeconds()
 		local shopJustReset = false
 
 		if liveSec ~= nil then
-			if not shopSyncedOnce then
-				shopRemainingSeconds = liveSec
-				shopSyncedOnce = true
-				lastSeenLiveSec = liveSec
+			if lastSeenLiveSec and lastSeenLiveSec <= 25 and liveSec > (lastSeenLiveSec + 15) then
+				shopJustReset = true
+				anchorShopClock(liveSec, now)
 			else
-				-- Reinicio real cuando venía bajo (<= 25s) y subió al restockear
-				if lastSeenLiveSec and lastSeenLiveSec <= 25 and liveSec > (lastSeenLiveSec + 15) then
-					shopJustReset = true
-					shopRemainingSeconds = liveSec
-				elseif liveSec <= shopRemainingSeconds then
-					-- Sincronización constante hacia abajo con el reloj real de la tienda
-					shopRemainingSeconds = liveSec
-				else
-					shopRemainingSeconds = math.max(0, shopRemainingSeconds - dt)
+				local expectedSec = computeAnchoredRemaining(now)
+				if not shopSyncedOnce or math.abs(expectedSec - liveSec) >= 2 then
+					anchorShopClock(liveSec, now)
 				end
-				lastSeenLiveSec = liveSec
 			end
-		else
-			shopRemainingSeconds = math.max(0, shopRemainingSeconds - dt)
+			lastSeenLiveSec = liveSec
 		end
+
+		shopRemainingSeconds = computeAnchoredRemaining(now)
 
 		if shopRemainingSeconds <= 0 and not shopJustReset then
 			shopJustReset = true
 			local afterResetSec = readShopClockSeconds()
-			shopRemainingSeconds = (afterResetSec and afterResetSec > 25) and afterResetSec or SHOP_FALLBACK_SECONDS
+			local nextSec = (afterResetSec and afterResetSec > 25) and afterResetSec or SHOP_FALLBACK_SECONDS
+			anchorShopClock(nextSec, now)
 			lastSeenLiveSec = afterResetSec
 		end
 
