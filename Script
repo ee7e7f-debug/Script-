@@ -335,7 +335,7 @@ local selectedChristmasBoss = "Auto (Nearest)"
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
--- Variables del contador sincronizado y auto-compra de Candy Cane Shop
+-- Variables del contador sincronizado y auto-compra independiente de Candy Cane Shop
 local CANDY_SHOP_CYCLE_SECONDS = 1200 -- 20 minutos
 local topBarTimerLabel = nil
 local topBarSearched = false
@@ -346,7 +346,6 @@ local previousRemainingShopSeconds = nil
 local autoBuySugarStarAuraEnabled = false
 local autoBuyFestiveTraitEnabled = false
 local pendingRestockBuyWindow = false
-local autoBuyBusy = false
 
 local rarityRankNames = {
 	[1] = "Common Boss",
@@ -412,7 +411,7 @@ local candyShopTimerLabel = xmasBossTab:AddLabel("Candy Cane Shop Reset: --:--")
 local xmasBossSelectedLabel = xmasBossTab:AddLabel("Selected Boss: Auto (Nearest)")
 local xmasBossStatusLabel = xmasBossTab:AddLabel("Christmas Boss: Waiting...")
 local xmasBossHpLabel = xmasBossTab:AddLabel("HP: -- / --")
-local autoBuyStatusLabel = autoBuyTab:AddLabel("Auto Buy: OFF | Aura: OFF | Festive: OFF")
+local autoBuyStatusLabel = autoBuyTab:AddLabel("Active: None")
 local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF")
 
 local lastBossStatus = ""
@@ -480,14 +479,19 @@ end
 
 local function updateAutoBuySummaryLabel(extraDetail)
 	if scriptDestroyed then return end
-	local anyOn = autoBuySugarStarAuraEnabled or autoBuyFestiveTraitEnabled
-	local baseText = "Auto Buy: " .. (anyOn and "ON" or "OFF")
-		.. " | Aura: " .. (autoBuySugarStarAuraEnabled and "ON" or "OFF")
-		.. " | Festive: " .. (autoBuyFestiveTraitEnabled and "ON" or "OFF")
-	if extraDetail and extraDetail ~= "" then
-		baseText = baseText .. " (" .. extraDetail .. ")"
+	local activeItems = {}
+	if autoBuySugarStarAuraEnabled then
+		table.insert(activeItems, "Sugar Star Ascension Aura")
 	end
-	setLabelIfChanged(autoBuyStatusLabel, "autoBuyStatus", baseText)
+	if autoBuyFestiveTraitEnabled then
+		table.insert(activeItems, "Festive Trait")
+	end
+
+	local text = "Active: " .. (#activeItems > 0 and table.concat(activeItems, " + ") or "None")
+	if extraDetail and extraDetail ~= "" then
+		text = text .. " | " .. extraDetail
+	end
+	setLabelIfChanged(autoBuyStatusLabel, "autoBuyStatus", text)
 end
 
 local function updateRepRebirthStatus()
@@ -501,7 +505,7 @@ local function updateRepRebirthStatus()
 end
 
 -- =====================================================================
--- CONTADOR SINCRONIZADO Y AUTO-COMPRA DE CANDY CANE SHOP
+-- CONTADOR SINCRONIZADO Y AUTO-COMPRA INDEPENDIENTE DE CANDY CANE SHOP
 -- =====================================================================
 local function formatSecondsToMMSS(sec)
 	if typeof(sec) ~= "number" or sec < 0 then return "--:--" end
@@ -622,17 +626,20 @@ local function tryClickShopRowUpgradeButton(rowObj)
 	return clickedAny
 end
 
-local function executeCandyShopAutoBuy(reasonText, onlyRowName)
-	if scriptDestroyed or autoBuyBusy then return end
-	if not autoBuySugarStarAuraEnabled and not autoBuyFestiveTraitEnabled then
-		updateAutoBuySummaryLabel()
-		return
+local function isItemSwitchEnabled(rowName)
+	if rowName == "SugarStarAscensionAura" then
+		return autoBuySugarStarAuraEnabled
+	elseif rowName == "FestiveTrait" then
+		return autoBuyFestiveTraitEnabled
 	end
+	return false
+end
 
-	autoBuyBusy = true
+local function buySingleShopItem(rowName, displayName, triggerTag)
+	if scriptDestroyed or not isItemSwitchEnabled(rowName) then return end
 
 	pcall(function()
-		updateAutoBuySummaryLabel("Buying: " .. tostring(reasonText or "Reset"))
+		updateAutoBuySummaryLabel("Buying " .. displayName .. " (" .. tostring(triggerTag) .. ")")
 
 		local shopGui = getChristmasShopGui()
 		local rowsFolder = shopGui
@@ -640,56 +647,45 @@ local function executeCandyShopAutoBuy(reasonText, onlyRowName)
 			and shopGui.Upgrades:FindFirstChild("Rows")
 
 		if not rowsFolder then
-			updateAutoBuySummaryLabel("Waiting Shop UI")
+			updateAutoBuySummaryLabel(displayName .. ": Shop UI not open")
 			return
 		end
 
-		local orderedTargets = {}
-		if onlyRowName == "SugarStarAscensionAura" then
-			if autoBuySugarStarAuraEnabled then
-				table.insert(orderedTargets, "SugarStarAscensionAura")
+		local rowObj = rowsFolder:FindFirstChild(rowName)
+		if not rowObj then
+			updateAutoBuySummaryLabel(displayName .. ": Row not found")
+			return
+		end
+
+		local clicked = false
+		for _ = 1, 3 do
+			if scriptDestroyed or not isItemSwitchEnabled(rowName) then break end
+			if tryClickShopRowUpgradeButton(rowObj) then
+				clicked = true
 			end
-		elseif onlyRowName == "FestiveTrait" then
-			if autoBuyFestiveTraitEnabled then
-				table.insert(orderedTargets, "FestiveTrait")
-			end
+			task.wait(0.15)
+		end
+
+		if clicked then
+			updateAutoBuySummaryLabel("Bought/Clicked: " .. displayName)
 		else
-			if autoBuySugarStarAuraEnabled then
-				table.insert(orderedTargets, "SugarStarAscensionAura")
-			end
-			if autoBuyFestiveTraitEnabled then
-				table.insert(orderedTargets, "FestiveTrait")
-			end
-		end
-
-		local boughtNames = {}
-		for attempt = 1, 3 do
-			if scriptDestroyed then break end
-			for _, rowName in ipairs(orderedTargets) do
-				if (rowName == "SugarStarAscensionAura" and autoBuySugarStarAuraEnabled)
-					or (rowName == "FestiveTrait" and autoBuyFestiveTraitEnabled) then
-					local rowObj = rowsFolder:FindFirstChild(rowName)
-					if rowObj and tryClickShopRowUpgradeButton(rowObj) then
-						boughtNames[rowName] = true
-					end
-				end
-			end
-			task.wait(0.2)
-		end
-
-		local summaryList = {}
-		for k in pairs(boughtNames) do
-			table.insert(summaryList, k)
-		end
-
-		if #summaryList > 0 then
-			updateAutoBuySummaryLabel("Clicked: " .. table.concat(summaryList, ", "))
-		else
-			updateAutoBuySummaryLabel("Checked")
+			updateAutoBuySummaryLabel(displayName .. ": Out of stock / Ready")
 		end
 	end)
+end
 
-	autoBuyBusy = false
+local function triggerActiveShopItems(triggerTag)
+	if scriptDestroyed then return end
+	if autoBuySugarStarAuraEnabled then
+		trackThread(task.spawn(function()
+			buySingleShopItem("SugarStarAscensionAura", "Sugar Star Ascension Aura", triggerTag)
+		end))
+	end
+	if autoBuyFestiveTraitEnabled then
+		trackThread(task.spawn(function()
+			buySingleShopItem("FestiveTrait", "Festive Trait", triggerTag)
+		end))
+	end
 end
 
 local function getCandyShopRemainingSeconds()
@@ -741,11 +737,9 @@ local function getCandyShopRemainingSeconds()
 	end
 	previousRemainingShopSeconds = currentRemaining
 
-	if (autoBuySugarStarAuraEnabled or autoBuyFestiveTraitEnabled) and pendingRestockBuyWindow and not autoBuyBusy then
+	if (autoBuySugarStarAuraEnabled or autoBuyFestiveTraitEnabled) and pendingRestockBuyWindow then
 		pendingRestockBuyWindow = false
-		trackThread(task.spawn(function()
-			executeCandyShopAutoBuy("Reset", nil)
-		end))
+		triggerActiveShopItems("Restock")
 	end
 
 	return currentRemaining
@@ -2008,16 +2002,15 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 end)
 
 -- =====================================================================
--- APARTADO EXCLUSIVO: AUTO BUY (SUGAR STAR ASCENSION AURA & FESTIVE TRAIT)
+-- APARTADO EXCLUSIVO: AUTO BUY (COMPRA INMEDIATA AL ELEGIR + EN CADA RESET)
 -- =====================================================================
 autoBuyTab:AddSwitch("Sugar Star Ascension Aura", function(state)
 	if scriptDestroyed then return end
 	autoBuySugarStarAuraEnabled = state
-	pendingRestockBuyWindow = false
 	updateAutoBuySummaryLabel()
 	if state then
 		trackThread(task.spawn(function()
-			executeCandyShopAutoBuy("Enabled", "SugarStarAscensionAura")
+			buySingleShopItem("SugarStarAscensionAura", "Sugar Star Ascension Aura", "Selected")
 		end))
 	end
 end)
@@ -2025,11 +2018,10 @@ end)
 autoBuyTab:AddSwitch("Festive Trait", function(state)
 	if scriptDestroyed then return end
 	autoBuyFestiveTraitEnabled = state
-	pendingRestockBuyWindow = false
 	updateAutoBuySummaryLabel()
 	if state then
 		trackThread(task.spawn(function()
-			executeCandyShopAutoBuy("Enabled", "FestiveTrait")
+			buySingleShopItem("FestiveTrait", "Festive Trait", "Selected")
 		end))
 	end
 end)
