@@ -292,6 +292,7 @@ registerNewGuis(existingGuisBeforeLoad)
 -- Apartados visibles principales
 local bossTab = window:AddTab("Auto Boss")
 local xmasBossTab = window:AddTab("Christmas Boss")
+local autoBuyTab = window:AddTab("Auto Buy")
 local repRebirthTab = window:AddTab("Fast Farm & Rebirth")
 local flyTab = window:AddTab("Fly")
 
@@ -342,7 +343,8 @@ local anchorShopSeconds = nil
 local anchorShopClock = nil
 local lastReadShopSeconds = nil
 local previousRemainingShopSeconds = nil
-local autoBuyCandyShopEnabled = false
+local autoBuySugarStarAuraEnabled = false
+local autoBuyFestiveTraitEnabled = false
 local pendingRestockBuyWindow = false
 local autoBuyBusy = false
 
@@ -403,28 +405,23 @@ local chestPartKeywords = {
 	"drop",
 }
 
-local targetCandyShopRows = {
-	"FestiveTrait",
-	"SugarStarAscensionAura",
-}
-
--- Etiquetas en Auto Boss, Christmas Boss y Fast Farm
+-- Etiquetas en Auto Boss, Christmas Boss, Auto Buy y Fast Farm
 local bossStatusLabel = bossTab:AddLabel("Boss: Waiting...")
 local bossHpLabel = bossTab:AddLabel("HP: -- / --")
 local candyShopTimerLabel = xmasBossTab:AddLabel("Candy Cane Shop Reset: --:--")
-local candyShopAutoBuyStatusLabel = xmasBossTab:AddLabel("Candy Auto Buy: OFF (FestiveTrait + SugarStarAscensionAura)")
 local xmasBossSelectedLabel = xmasBossTab:AddLabel("Selected Boss: Auto (Nearest)")
 local xmasBossStatusLabel = xmasBossTab:AddLabel("Christmas Boss: Waiting...")
 local xmasBossHpLabel = xmasBossTab:AddLabel("HP: -- / --")
+local autoBuyStatusLabel = autoBuyTab:AddLabel("Auto Buy: OFF | Aura: OFF | Festive: OFF")
 local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF")
 
 local lastBossStatus = ""
 local lastBossHp = ""
 local lastCandyShopTimerText = ""
-local lastCandyAutoBuyStatusText = ""
 local lastXmasBossSelected = ""
 local lastXmasBossStatus = ""
 local lastXmasBossHp = ""
+local lastAutoBuyStatusText = ""
 local lastRepRebirthText = ""
 local lastTopBarBadgeText = ""
 
@@ -445,11 +442,6 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 			lastCandyShopTimerText = newText
 			labelObj.Text = newText
 		end
-	elseif cacheKey == "candyAutoBuyStatus" then
-		if lastCandyAutoBuyStatusText ~= newText then
-			lastCandyAutoBuyStatusText = newText
-			labelObj.Text = newText
-		end
 	elseif cacheKey == "xmasBossSelected" then
 		if lastXmasBossSelected ~= newText then
 			lastXmasBossSelected = newText
@@ -463,6 +455,11 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	elseif cacheKey == "xmasBossHp" then
 		if lastXmasBossHp ~= newText then
 			lastXmasBossHp = newText
+			labelObj.Text = newText
+		end
+	elseif cacheKey == "autoBuyStatus" then
+		if lastAutoBuyStatusText ~= newText then
+			lastAutoBuyStatusText = newText
 			labelObj.Text = newText
 		end
 	elseif cacheKey == "repRebirth" then
@@ -479,6 +476,18 @@ local function setTopBarBadgeIfChanged(badgeObj, newText)
 		lastTopBarBadgeText = newText
 		badgeObj.Text = newText
 	end
+end
+
+local function updateAutoBuySummaryLabel(extraDetail)
+	if scriptDestroyed then return end
+	local anyOn = autoBuySugarStarAuraEnabled or autoBuyFestiveTraitEnabled
+	local baseText = "Auto Buy: " .. (anyOn and "ON" or "OFF")
+		.. " | Aura: " .. (autoBuySugarStarAuraEnabled and "ON" or "OFF")
+		.. " | Festive: " .. (autoBuyFestiveTraitEnabled and "ON" or "OFF")
+	if extraDetail and extraDetail ~= "" then
+		baseText = baseText .. " (" .. extraDetail .. ")"
+	end
+	setLabelIfChanged(autoBuyStatusLabel, "autoBuyStatus", baseText)
 end
 
 local function updateRepRebirthStatus()
@@ -613,16 +622,17 @@ local function tryClickShopRowUpgradeButton(rowObj)
 	return clickedAny
 end
 
-local function executeCandyShopAutoBuy(reasonText)
+local function executeCandyShopAutoBuy(reasonText, onlyRowName)
 	if scriptDestroyed or autoBuyBusy then return end
+	if not autoBuySugarStarAuraEnabled and not autoBuyFestiveTraitEnabled then
+		updateAutoBuySummaryLabel()
+		return
+	end
+
 	autoBuyBusy = true
 
 	pcall(function()
-		setLabelIfChanged(
-			candyShopAutoBuyStatusLabel,
-			"candyAutoBuyStatus",
-			"Candy Auto Buy: Buying (" .. tostring(reasonText or "Reset") .. ")..."
-		)
+		updateAutoBuySummaryLabel("Buying: " .. tostring(reasonText or "Reset"))
 
 		local shopGui = getChristmasShopGui()
 		local rowsFolder = shopGui
@@ -630,21 +640,38 @@ local function executeCandyShopAutoBuy(reasonText)
 			and shopGui.Upgrades:FindFirstChild("Rows")
 
 		if not rowsFolder then
-			setLabelIfChanged(
-				candyShopAutoBuyStatusLabel,
-				"candyAutoBuyStatus",
-				"Candy Auto Buy: ON (Waiting Shop UI)"
-			)
+			updateAutoBuySummaryLabel("Waiting Shop UI")
 			return
+		end
+
+		local orderedTargets = {}
+		if onlyRowName == "SugarStarAscensionAura" then
+			if autoBuySugarStarAuraEnabled then
+				table.insert(orderedTargets, "SugarStarAscensionAura")
+			end
+		elseif onlyRowName == "FestiveTrait" then
+			if autoBuyFestiveTraitEnabled then
+				table.insert(orderedTargets, "FestiveTrait")
+			end
+		else
+			if autoBuySugarStarAuraEnabled then
+				table.insert(orderedTargets, "SugarStarAscensionAura")
+			end
+			if autoBuyFestiveTraitEnabled then
+				table.insert(orderedTargets, "FestiveTrait")
+			end
 		end
 
 		local boughtNames = {}
 		for attempt = 1, 3 do
-			if scriptDestroyed or not autoBuyCandyShopEnabled then break end
-			for _, rowName in ipairs(targetCandyShopRows) do
-				local rowObj = rowsFolder:FindFirstChild(rowName)
-				if rowObj and tryClickShopRowUpgradeButton(rowObj) then
-					boughtNames[rowName] = true
+			if scriptDestroyed then break end
+			for _, rowName in ipairs(orderedTargets) do
+				if (rowName == "SugarStarAscensionAura" and autoBuySugarStarAuraEnabled)
+					or (rowName == "FestiveTrait" and autoBuyFestiveTraitEnabled) then
+					local rowObj = rowsFolder:FindFirstChild(rowName)
+					if rowObj and tryClickShopRowUpgradeButton(rowObj) then
+						boughtNames[rowName] = true
+					end
 				end
 			end
 			task.wait(0.2)
@@ -656,17 +683,9 @@ local function executeCandyShopAutoBuy(reasonText)
 		end
 
 		if #summaryList > 0 then
-			setLabelIfChanged(
-				candyShopAutoBuyStatusLabel,
-				"candyAutoBuyStatus",
-				"Candy Auto Buy: Triggered (" .. table.concat(summaryList, ", ") .. ")"
-			)
+			updateAutoBuySummaryLabel("Clicked: " .. table.concat(summaryList, ", "))
 		else
-			setLabelIfChanged(
-				candyShopAutoBuyStatusLabel,
-				"candyAutoBuyStatus",
-				"Candy Auto Buy: ON (No Stock / Checked)"
-			)
+			updateAutoBuySummaryLabel("Checked")
 		end
 	end)
 
@@ -715,7 +734,6 @@ local function getCandyShopRemainingSeconds()
 		end
 	end
 
-	-- Detectar reinicio del contador (salto hacia arriba al restockear o vuelta de ciclo)
 	if previousRemainingShopSeconds ~= nil and currentRemaining ~= nil then
 		if currentRemaining > (previousRemainingShopSeconds + 2) then
 			pendingRestockBuyWindow = true
@@ -723,10 +741,10 @@ local function getCandyShopRemainingSeconds()
 	end
 	previousRemainingShopSeconds = currentRemaining
 
-	if autoBuyCandyShopEnabled and pendingRestockBuyWindow and not autoBuyBusy then
+	if (autoBuySugarStarAuraEnabled or autoBuyFestiveTraitEnabled) and pendingRestockBuyWindow and not autoBuyBusy then
 		pendingRestockBuyWindow = false
 		trackThread(task.spawn(function()
-			executeCandyShopAutoBuy("Restock")
+			executeCandyShopAutoBuy("Reset", nil)
 		end))
 	end
 
@@ -1883,7 +1901,7 @@ bossTab:AddSwitch("Auto Boss", function(state)
 end)
 
 -- =====================================================================
--- CONTROLES DE APARTADO: CHRISTMAS BOSS (SELECTOR + AUTO CLAIM + NOCLIP + AUTO BUY)
+-- CONTROLES DE APARTADO: CHRISTMAS BOSS (SELECTOR + AUTO CLAIM + NOCLIP)
 -- =====================================================================
 local xmasDropdown = xmasBossTab:AddDropdown("Select Christmas Boss", function(selectedOption)
 	if scriptDestroyed then return end
@@ -1895,21 +1913,6 @@ end)
 for _, optName in ipairs(christmasBossOptions) do
 	xmasDropdown:Add(optName)
 end
-
-xmasBossTab:AddSwitch("Auto Buy FestiveTrait & SugarStarAura", function(state)
-	if scriptDestroyed then return end
-	autoBuyCandyShopEnabled = state
-	pendingRestockBuyWindow = false
-
-	if state then
-		setLabelIfChanged(candyShopAutoBuyStatusLabel, "candyAutoBuyStatus", "Candy Auto Buy: ON (Waiting Next Reset)")
-		trackThread(task.spawn(function()
-			executeCandyShopAutoBuy("Enabled")
-		end))
-	else
-		setLabelIfChanged(candyShopAutoBuyStatusLabel, "candyAutoBuyStatus", "Candy Auto Buy: OFF")
-	end
-end)
 
 xmasBossTab:AddSwitch("NoClip Boss Chests", function(state)
 	if scriptDestroyed then return end
@@ -2005,15 +2008,43 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 end)
 
 -- =====================================================================
+-- APARTADO EXCLUSIVO: AUTO BUY (SUGAR STAR ASCENSION AURA & FESTIVE TRAIT)
+-- =====================================================================
+autoBuyTab:AddSwitch("Sugar Star Ascension Aura", function(state)
+	if scriptDestroyed then return end
+	autoBuySugarStarAuraEnabled = state
+	pendingRestockBuyWindow = false
+	updateAutoBuySummaryLabel()
+	if state then
+		trackThread(task.spawn(function()
+			executeCandyShopAutoBuy("Enabled", "SugarStarAscensionAura")
+		end))
+	end
+end)
+
+autoBuyTab:AddSwitch("Festive Trait", function(state)
+	if scriptDestroyed then return end
+	autoBuyFestiveTraitEnabled = state
+	pendingRestockBuyWindow = false
+	updateAutoBuySummaryLabel()
+	if state then
+		trackThread(task.spawn(function()
+			executeCandyShopAutoBuy("Enabled", "FestiveTrait")
+		end))
+	end
+end)
+
+-- =====================================================================
 -- CERRAR SCRIPT (DESHACER VENTANA, APAGAR TODO Y BLOQUEAR RE-EJECUCIÓN)
 -- =====================================================================
 local hubKeywords = {
 	"boss & utility hub",
 	"auto boss",
 	"christmas boss",
+	"auto buy",
+	"sugar star ascension aura",
+	"festive trait",
 	"candy cane shop reset",
-	"candy auto buy",
-	"auto buy festivtrait & sugarstaraura",
 	"select christmas boss",
 	"noclip boss chests",
 	"auto claim boss chest",
@@ -2116,7 +2147,8 @@ local function closeScriptCompletely()
 	xmasAutoBossEnabled = false
 	xmasClaimingChest = false
 	chestNoClipEnabled = false
-	autoBuyCandyShopEnabled = false
+	autoBuySugarStarAuraEnabled = false
+	autoBuyFestiveTraitEnabled = false
 	pendingRestockBuyWindow = false
 	autoRebirthEnabled = false
 	fastRepEnabled = false
