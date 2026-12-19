@@ -323,22 +323,24 @@ local lastTriggeredStompKey = nil
 local punchHitboxMultiplier = 4.5
 local expandedPunchParts = {}
 
--- Variables de Christmas Boss + Auto Reclamo de Cofre al Derrotar + NoClip Cofres Ligero
+-- Variables de Christmas Boss + Auto Reclamo de Cofre al Derrotar + NoClip Cofres Continuo
 local xmasAutoBossEnabled = false
 local xmasAutoClaimChestEnabled = true
 local chestNoClipEnabled = true
 local xmasBossTpConnection = nil
 local activeXmasBossTarget = nil
 local lastEngagedXmasBossName = nil
+local lastEngagedXmasBossSlot = 1
 local xmasClaimingChest = false
 local xmasHeightAboveTop = 18
 local selectedChristmasBoss = "Auto (Nearest)"
 local selectedSecondChristmasBoss = "None"
+local secondBossEnabled = false
 local activeBossSlot = 1 -- 1 = prioridad al primer selector, 2 = segundo selector
-local secondBossSwitchDelay = 3 -- Pausa de 3s antes de cambiar al 2do boss
-local pendingSecondBossClock = 0
+local secondBossSwitchDelay = 3 -- Pausa de 3s tras reclamar cofre antes de cambiar de boss
+local pendingSlotSwitchTarget = nil
+local pendingSlotSwitchClock = 0
 local originalChestCollideStates = {}
-local processedNoClipParts = {}
 
 -- Variables del contador sincronizado y auto-compra independiente de Candy Cane Shop
 local CANDY_SHOP_CYCLE_SECONDS = 1200 -- 20 minutos
@@ -422,7 +424,7 @@ local chestPartKeywords = {
 local bossStatusLabel = bossTab:AddLabel("Boss: Waiting...")
 local bossHpLabel = bossTab:AddLabel("HP: -- / --")
 local candyShopTimerLabel = xmasBossTab:AddLabel("Candy Cane Shop Reset: --:--")
-local xmasBossSelectedLabel = xmasBossTab:AddLabel("Selected Boss: Auto (Nearest) | 2nd: None")
+local xmasBossSelectedLabel = xmasBossTab:AddLabel("Selected Boss: Auto (Nearest) | 2nd: OFF")
 local xmasBossStatusLabel = xmasBossTab:AddLabel("Christmas Boss: Waiting...")
 local xmasBossHpLabel = xmasBossTab:AddLabel("HP: -- / --")
 local autoBuyStatusLabel = autoBuyTab:AddLabel("Active: None")
@@ -483,11 +485,16 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	end
 end
 
+local function isSecondBossActive()
+	return secondBossEnabled and selectedSecondChristmasBoss ~= "None"
+end
+
 local function refreshSelectedBossesLabel()
+	local secondText = isSecondBossActive() and (selectedSecondChristmasBoss .. " (ON)") or "OFF"
 	setLabelIfChanged(
 		xmasBossSelectedLabel,
 		"xmasBossSelected",
-		"Selected Boss: " .. selectedChristmasBoss .. " | 2nd: " .. selectedSecondChristmasBoss
+		"Selected Boss: " .. selectedChristmasBoss .. " | 2nd: " .. secondText
 	)
 end
 
@@ -829,7 +836,7 @@ local function updateCandyShopTimerUI()
 end
 
 -- =====================================================================
--- SIN COLISIÓN EN COFRES (OPTIMIZADO SIN ESCANEO PESADO DE WORKSPACE)
+-- SIN COLISIÓN EN COFRES (FORZADO CONTINUO CONTRA RESETS DEL JUEGO)
 -- =====================================================================
 local function isChestRelatedName(nameStr)
 	local lower = string.lower(tostring(nameStr or ""))
@@ -849,13 +856,12 @@ local function setChestPartNoCollision(part)
 	if part.CanCollide then
 		part.CanCollide = false
 	end
-	processedNoClipParts[part] = true
 end
 
 local function scanFolderForChestNoClip(rootObj, matchAnyPart)
 	if not rootObj then return end
 	for _, desc in ipairs(rootObj:GetDescendants()) do
-		if desc:IsA("BasePart") and not processedNoClipParts[desc] then
+		if desc:IsA("BasePart") then
 			if matchAnyPart or isChestRelatedName(desc.Name) or (desc.Parent and isChestRelatedName(desc.Parent.Name)) then
 				setChestPartNoCollision(desc)
 			end
@@ -888,7 +894,6 @@ local function restoreChestCollisions()
 		end)
 		originalChestCollideStates[part] = nil
 	end
-	table.clear(processedNoClipParts)
 end
 
 -- =====================================================================
@@ -1294,47 +1299,50 @@ local function findChristmasBossByOption(optionName)
 	return bestBoss
 end
 
--- Prioridad: primero Boss 1 (si está vivo), si no, espera 3s antes de pasar al Boss 2
+-- Ciclo estricto: Slot 1 -> cofre -> pausa 3s -> Slot 2 -> cofre -> pausa 3s -> Slot 1
 local function findActiveChristmasBoss()
 	local now = os.clock()
+	local secondActive = isSecondBossActive()
+
+	if pendingSlotSwitchTarget ~= nil and pendingSlotSwitchClock > 0 then
+		local remaining = pendingSlotSwitchClock - now
+		if remaining > 0 then
+			return nil, activeBossSlot, remaining
+		end
+		activeBossSlot = pendingSlotSwitchTarget
+		pendingSlotSwitchTarget = nil
+		pendingSlotSwitchClock = 0
+	end
 
 	if activeBossSlot == 1 then
 		local boss1 = findChristmasBossByOption(selectedChristmasBoss)
 		if boss1 then
-			pendingSecondBossClock = 0
 			return boss1, 1, 0
 		end
-		if selectedSecondChristmasBoss ~= "None" then
+		if secondActive and lastEngagedXmasBossName == nil then
 			local boss2 = findChristmasBossByOption(selectedSecondChristmasBoss)
 			if boss2 then
-				if pendingSecondBossClock == 0 then
-					pendingSecondBossClock = now + secondBossSwitchDelay
-				end
-				local remaining = pendingSecondBossClock - now
-				if remaining <= 0 then
-					pendingSecondBossClock = 0
-					activeBossSlot = 2
-					return boss2, 2, 0
-				end
-				return nil, 1, remaining
+				activeBossSlot = 2
+				return boss2, 2, 0
 			end
 		end
-		pendingSecondBossClock = 0
 		return nil, 1, 0
 	else
-		local boss2 = findChristmasBossByOption(selectedSecondChristmasBoss)
-		if boss2 then
-			return boss2, 2, 0
+		if secondActive then
+			local boss2 = findChristmasBossByOption(selectedSecondChristmasBoss)
+			if boss2 then
+				return boss2, 2, 0
+			end
 		end
-		local boss1 = findChristmasBossByOption(selectedChristmasBoss)
-		if boss1 then
+		if lastEngagedXmasBossName == nil then
+			local boss1 = findChristmasBossByOption(selectedChristmasBoss)
+			if boss1 then
+				activeBossSlot = 1
+				return boss1, 1, 0
+			end
 			activeBossSlot = 1
-			pendingSecondBossClock = 0
-			return boss1, 1, 0
 		end
-		activeBossSlot = 1
-		pendingSecondBossClock = 0
-		return nil, 1, 0
+		return nil, 2, 0
 	end
 end
 
@@ -1624,6 +1632,9 @@ local function claimChestAtTarget(chestObj, shouldEquipPushupsAfter)
 
 	for _ = 1, 3 do
 		if scriptDestroyed or not xmasAutoBossEnabled then break end
+		if chestNoClipEnabled then
+			applyNoCollisionToChests()
+		end
 		pcall(function()
 			hrp.CFrame = CFrame.new(targetPos)
 			for _, rootFolder in ipairs(searchRoots) do
@@ -2227,15 +2238,17 @@ bossTab:AddSwitch("Auto Boss", function(state)
 end)
 
 -- =====================================================================
--- CONTROLES DE APARTADO: CHRISTMAS BOSS (2 SELECTORES + AUTO CLAIM + NOCLIP)
+-- CONTROLES DE APARTADO: CHRISTMAS BOSS (2 SELECTORES + SWITCH + AUTO CLAIM + NOCLIP)
 -- =====================================================================
 local xmasDropdown = xmasBossTab:AddDropdown("Select Christmas Boss", function(selectedOption)
 	if scriptDestroyed then return end
 	selectedChristmasBoss = tostring(selectedOption or "Auto (Nearest)")
 	activeXmasBossTarget = nil
 	lastEngagedXmasBossName = nil
+	lastEngagedXmasBossSlot = 1
 	activeBossSlot = 1
-	pendingSecondBossClock = 0
+	pendingSlotSwitchTarget = nil
+	pendingSlotSwitchClock = 0
 	refreshSelectedBossesLabel()
 end)
 
@@ -2243,11 +2256,24 @@ for _, optName in ipairs(christmasBossOptions) do
 	xmasDropdown:Add(optName)
 end
 
+xmasBossTab:AddSwitch("Enable Second Boss", function(state)
+	if scriptDestroyed then return end
+	secondBossEnabled = state
+	pendingSlotSwitchTarget = nil
+	pendingSlotSwitchClock = 0
+	if not state and activeBossSlot == 2 then
+		activeBossSlot = 1
+		activeXmasBossTarget = nil
+	end
+	refreshSelectedBossesLabel()
+end)
+
 local xmasSecondDropdown = xmasBossTab:AddDropdown("Select Second Christmas Boss", function(selectedOption)
 	if scriptDestroyed then return end
 	selectedSecondChristmasBoss = tostring(selectedOption or "None")
-	pendingSecondBossClock = 0
-	if activeBossSlot == 2 and selectedSecondChristmasBoss == "None" then
+	pendingSlotSwitchTarget = nil
+	pendingSlotSwitchClock = 0
+	if activeBossSlot == 2 and not isSecondBossActive() then
 		activeBossSlot = 1
 		activeXmasBossTarget = nil
 	end
@@ -2284,8 +2310,10 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 
 	xmasClaimingChest = false
 	lastEngagedXmasBossName = nil
+	lastEngagedXmasBossSlot = 1
 	activeBossSlot = 1
-	pendingSecondBossClock = 0
+	pendingSlotSwitchTarget = nil
+	pendingSlotSwitchClock = 0
 
 	if not state or scriptDestroyed then
 		activeXmasBossTarget = nil
@@ -2325,6 +2353,7 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 			if xBoss then
 				activeXmasBossTarget = xBoss
 				lastEngagedXmasBossName = xBoss.Name
+				lastEngagedXmasBossSlot = slotUsed
 				local _, _, hpText = readBossHP(xBoss)
 				setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: " .. hpText)
 				setLabelIfChanged(
@@ -2339,6 +2368,7 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 				if lastEngagedXmasBossName then
 					xmasClaimingChest = true
 					local engagedBossName = lastEngagedXmasBossName
+					local engagedSlot = lastEngagedXmasBossSlot
 					lastEngagedXmasBossName = nil
 
 					if xmasAutoClaimChestEnabled then
@@ -2346,34 +2376,47 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 						if chestObj then
 							setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Claiming Chest: " .. chestObj.Name)
 							claimChestAtTarget(chestObj, true)
-						elseif alwaysEquipPushupsEnabled then
-							forceEquipPushupsAfterChest()
+						else
+							task.wait(0.5)
+							chestObj = findChristmasChestTarget(engagedBossName)
+							if chestObj then
+								setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Claiming Chest: " .. chestObj.Name)
+								claimChestAtTarget(chestObj, true)
+							elseif alwaysEquipPushupsEnabled then
+								forceEquipPushupsAfterChest()
+							end
 						end
 					elseif alwaysEquipPushupsEnabled then
 						forceEquipPushupsAfterChest()
 					end
 
-					-- Si terminó el boss 1 y hay boss 2 configurado, arma la espera de 3s; si no, vuelve al 1
-					if activeBossSlot == 1 and selectedSecondChristmasBoss ~= "None" then
-						pendingSecondBossClock = os.clock() + secondBossSwitchDelay
+					if engagedSlot == 1 and isSecondBossActive() then
+						pendingSlotSwitchTarget = 2
+						pendingSlotSwitchClock = os.clock() + secondBossSwitchDelay
+					elseif engagedSlot == 2 then
+						activeBossSlot = 1
+						pendingSlotSwitchTarget = nil
+						pendingSlotSwitchClock = 0
 					else
 						activeBossSlot = 1
-						pendingSecondBossClock = 0
+						pendingSlotSwitchTarget = nil
+						pendingSlotSwitchClock = 0
 					end
 
 					xmasClaimingChest = false
 				elseif switchWaitRemaining and switchWaitRemaining > 0 then
+					local nextLabel = (pendingSlotSwitchTarget == 2) and "2nd Boss" or "1st Boss"
 					setLabelIfChanged(
 						xmasBossStatusLabel,
 						"xmasBossStatus",
-						string.format("Switching to 2nd Boss in %.1fs...", switchWaitRemaining)
+						string.format("Switching to %s in %.1fs...", nextLabel, switchWaitRemaining)
 					)
 					setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: -- / --")
 				else
 					activeBossSlot = 1
 					local waitLabel = selectedChristmasBoss
-					if selectedSecondChristmasBoss ~= "None" then
-						waitLabel = waitLabel .. " -> " .. selectedSecondChristmasBoss
+					if isSecondBossActive() then
+						waitLabel = waitLabel .. " <-> " .. selectedSecondChristmasBoss
 					end
 					setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: Waiting (" .. waitLabel .. ")...")
 					setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: -- / --")
@@ -2422,6 +2465,7 @@ local hubKeywords = {
 	"festive trait",
 	"candy cane shop reset",
 	"select christmas boss",
+	"enable second boss",
 	"select second christmas boss",
 	"noclip boss chests",
 	"auto claim boss chest",
@@ -2641,19 +2685,16 @@ end
 
 enableSmoothScrolling()
 
--- NoClip inicial ligero + Contador de vida + Anti-Void + Reloj de 20 min
+-- NoClip inicial continuo + Contador de vida + Anti-Void + Reloj de 20 min
 if chestNoClipEnabled then
 	applyNoCollisionToChests()
 end
-
-local noClipRefreshCounter = 0
 
 trackThread(task.spawn(function()
 	while not scriptDestroyed do
 		updateCandyShopTimerUI()
 
-		noClipRefreshCounter += 1
-		if chestNoClipEnabled and (noClipRefreshCounter % 30 == 0) then
+		if chestNoClipEnabled then
 			applyNoCollisionToChests()
 		end
 
