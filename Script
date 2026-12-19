@@ -301,6 +301,7 @@ registerNewGuis(existingGuisBeforeLoad)
 -- Variables de control
 local autoRebirthEnabled = false
 local fastRepEnabled = false
+local alwaysEquipPushupsEnabled = false
 local controlledSpeedEnabled = true
 local flyEnabled = false
 local flyConnection = nil
@@ -332,6 +333,10 @@ local lastEngagedXmasBossName = nil
 local xmasClaimingChest = false
 local xmasHeightAboveTop = 18
 local selectedChristmasBoss = "Auto (Nearest)"
+local selectedSecondChristmasBoss = "None"
+local activeBossSlot = 1 -- 1 = prioridad al primer selector, 2 = segundo selector
+local secondBossSwitchDelay = 3 -- Pausa de 3s antes de cambiar al 2do boss
+local pendingSecondBossClock = 0
 local originalChestCollideStates = {}
 local processedNoClipParts = {}
 
@@ -385,6 +390,15 @@ local christmasBossOptions = {
 	"North Star Titan",
 }
 
+local secondChristmasBossOptions = {
+	"None",
+	"Cookie Crusher",
+	"Frostfang Yeti",
+	"Peppermint Commander",
+	"Krampus Warlord",
+	"North Star Titan",
+}
+
 local christmasChestMarkerByBoss = {
 	["cookie crusher"] = "Chest_CookieCrate_T1_FXAttach",
 	["frostfang yeti"] = "Chest_FrostfangChest_T2_FXAttach",
@@ -408,11 +422,11 @@ local chestPartKeywords = {
 local bossStatusLabel = bossTab:AddLabel("Boss: Waiting...")
 local bossHpLabel = bossTab:AddLabel("HP: -- / --")
 local candyShopTimerLabel = xmasBossTab:AddLabel("Candy Cane Shop Reset: --:--")
-local xmasBossSelectedLabel = xmasBossTab:AddLabel("Selected Boss: Auto (Nearest)")
+local xmasBossSelectedLabel = xmasBossTab:AddLabel("Selected Boss: Auto (Nearest) | 2nd: None")
 local xmasBossStatusLabel = xmasBossTab:AddLabel("Christmas Boss: Waiting...")
 local xmasBossHpLabel = xmasBossTab:AddLabel("HP: -- / --")
 local autoBuyStatusLabel = autoBuyTab:AddLabel("Active: None")
-local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF")
+local repRebirthStatusLabel = repRebirthTab:AddLabel("Rebirth: OFF | Fast Rep: OFF | Pushups: OFF")
 
 local lastBossStatus = ""
 local lastBossHp = ""
@@ -469,6 +483,14 @@ local function setLabelIfChanged(labelObj, cacheKey, newText)
 	end
 end
 
+local function refreshSelectedBossesLabel()
+	setLabelIfChanged(
+		xmasBossSelectedLabel,
+		"xmasBossSelected",
+		"Selected Boss: " .. selectedChristmasBoss .. " | 2nd: " .. selectedSecondChristmasBoss
+	)
+end
+
 local function setTopBarBadgeIfChanged(badgeObj, newText)
 	if scriptDestroyed or not badgeObj or not badgeObj.Parent then return end
 	if lastTopBarBadgeText ~= newText then
@@ -501,6 +523,7 @@ local function updateRepRebirthStatus()
 		"repRebirth",
 		"Rebirth: " .. (autoRebirthEnabled and "ON" or "OFF")
 			.. " | Fast Rep: " .. (fastRepEnabled and "ON" or "OFF")
+			.. " | Pushups: " .. (alwaysEquipPushupsEnabled and "ON" or "OFF")
 	)
 end
 
@@ -1185,13 +1208,15 @@ local function isBossAlive(model)
 	return true
 end
 
-local function matchesSelectedChristmasBoss(model)
+local function matchesChristmasBossOption(model, optionName)
 	if not isBossAlive(model) then return false end
+	if not optionName or optionName == "None" then return false end
+
 	local nameLower = string.lower(model.Name or "")
 	local bossIdLower = string.lower(tostring(model:GetAttribute("BossId") or ""))
 
-	if selectedChristmasBoss ~= "Auto (Nearest)" then
-		local targetLower = string.lower(selectedChristmasBoss)
+	if optionName ~= "Auto (Nearest)" then
+		local targetLower = string.lower(optionName)
 		local targetCompact = string.gsub(targetLower, "%s+", "")
 		return nameLower == targetLower
 			or string.find(nameLower, targetLower, 1, true) ~= nil
@@ -1229,7 +1254,9 @@ local function findActiveBoss()
 	return nil
 end
 
-local function findActiveChristmasBoss()
+local function findChristmasBossByOption(optionName)
+	if not optionName or optionName == "None" then return nil end
+
 	local origin = Vector3.zero
 	pcall(function()
 		local hrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
@@ -1240,7 +1267,7 @@ local function findActiveChristmasBoss()
 	local bestDist = math.huge
 
 	for _, child in ipairs(workspace:GetChildren()) do
-		if child:IsA("Model") and matchesSelectedChristmasBoss(child) then
+		if child:IsA("Model") and matchesChristmasBossOption(child, optionName) then
 			local part = getBossPart(child)
 			local dist = part and (part.Position - origin).Magnitude or 0
 			if dist < bestDist then
@@ -1253,7 +1280,7 @@ local function findActiveChristmasBoss()
 	local arena = workspace:FindFirstChild("Events") and workspace.Events:FindFirstChild("BossArena")
 	if arena then
 		for _, desc in ipairs(arena:GetDescendants()) do
-			if desc:IsA("Model") and matchesSelectedChristmasBoss(desc) then
+			if desc:IsA("Model") and matchesChristmasBossOption(desc, optionName) then
 				local part = getBossPart(desc)
 				local dist = part and (part.Position - origin).Magnitude or 0
 				if dist < bestDist then
@@ -1265,6 +1292,50 @@ local function findActiveChristmasBoss()
 	end
 
 	return bestBoss
+end
+
+-- Prioridad: primero Boss 1 (si está vivo), si no, espera 3s antes de pasar al Boss 2
+local function findActiveChristmasBoss()
+	local now = os.clock()
+
+	if activeBossSlot == 1 then
+		local boss1 = findChristmasBossByOption(selectedChristmasBoss)
+		if boss1 then
+			pendingSecondBossClock = 0
+			return boss1, 1, 0
+		end
+		if selectedSecondChristmasBoss ~= "None" then
+			local boss2 = findChristmasBossByOption(selectedSecondChristmasBoss)
+			if boss2 then
+				if pendingSecondBossClock == 0 then
+					pendingSecondBossClock = now + secondBossSwitchDelay
+				end
+				local remaining = pendingSecondBossClock - now
+				if remaining <= 0 then
+					pendingSecondBossClock = 0
+					activeBossSlot = 2
+					return boss2, 2, 0
+				end
+				return nil, 1, remaining
+			end
+		end
+		pendingSecondBossClock = 0
+		return nil, 1, 0
+	else
+		local boss2 = findChristmasBossByOption(selectedSecondChristmasBoss)
+		if boss2 then
+			return boss2, 2, 0
+		end
+		local boss1 = findChristmasBossByOption(selectedChristmasBoss)
+		if boss1 then
+			activeBossSlot = 1
+			pendingSecondBossClock = 0
+			return boss1, 1, 0
+		end
+		activeBossSlot = 1
+		pendingSecondBossClock = 0
+		return nil, 1, 0
+	end
 end
 
 local function findChristmasChestTarget(bossNameHint)
@@ -1326,7 +1397,210 @@ local function findChristmasChestTarget(bossNameHint)
 	return bestObj
 end
 
-local function claimChestAtTarget(chestObj)
+-- =====================================================================
+-- EQUIPAR PUSHUPS UNA VEZ; RE-EQUIPAR SOLO AL MORIR, SI SE ELIGE OTRO
+-- O AL TERMINAR DE ABRIR EL COFRE DEL BOSS SELECCIONADO
+-- =====================================================================
+local pushupsNeedsEquip = false
+local pushupsCharConn = nil
+local pushupsMovesConn = nil
+local lastPushupsUiClickClock = 0
+
+local function isPushupsHeldByCharacter()
+	local char = lp.Character
+	local tool = char and char:FindFirstChild("Pushups")
+	return tool ~= nil and tool:IsA("Tool")
+end
+
+local function findPushupsMoveRow()
+	local pg = lp:FindFirstChild("PlayerGui")
+	local gameGui = pg and pg:FindFirstChild("gameGui")
+	local movesMenu = gameGui and gameGui:FindFirstChild("movesNewMenu")
+	local scrollingList = movesMenu
+		and movesMenu:FindFirstChild("Content")
+		and movesMenu.Content:FindFirstChild("List")
+		and movesMenu.Content.List:FindFirstChild("ScrollingFrame")
+
+	if scrollingList then
+		local direct = scrollingList:FindFirstChild("Pushups")
+		if direct then return direct end
+	end
+
+	if movesMenu then
+		for _, desc in ipairs(movesMenu:GetDescendants()) do
+			if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and string.lower(tostring(desc.Text or "")) == "pushups" then
+				local cur = desc.Parent
+				while cur and cur ~= movesMenu do
+					if cur:IsA("GuiObject") and cur.Parent == scrollingList then
+						return cur
+					end
+					cur = cur.Parent
+				end
+				if desc.Parent and desc.Parent:IsA("GuiObject") then
+					return desc.Parent
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getPushupsRowActionState(row)
+	if not row then return nil, nil end
+	for _, desc in ipairs(row:GetDescendants()) do
+		if desc:IsA("GuiButton") then
+			local rawTxt = ""
+			if desc:IsA("TextButton") then
+				rawTxt = tostring(desc.Text or "")
+			else
+				local lbl = desc:FindFirstChildWhichIsA("TextLabel", true)
+				if lbl then
+					rawTxt = tostring(lbl.Text or "")
+				end
+			end
+			local lowerTxt = string.gsub(string.lower(rawTxt), "^%s*(.-)%s*$", "%1")
+			if lowerTxt == "equip" then
+				return "equip", desc
+			elseif lowerTxt == "unequip" then
+				return "unequip", desc
+			end
+		end
+	end
+	return nil, nil
+end
+
+local function equipPushupsToolFromBackpack()
+	if scriptDestroyed then return false end
+	if isPushupsHeldByCharacter() then
+		return true
+	end
+
+	local equipped = false
+	pcall(function()
+		local char = lp.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local backpack = lp:FindFirstChild("Backpack")
+		if not char or not hum or not backpack then return end
+
+		local bpTool = backpack:FindFirstChild("Pushups")
+		if bpTool and bpTool:IsA("Tool") then
+			hum:EquipTool(bpTool)
+			equipped = true
+		end
+	end)
+	return equipped
+end
+
+local function equipPushupsOnceWhenNeeded()
+	if not alwaysEquipPushupsEnabled or not pushupsNeedsEquip or scriptDestroyed then
+		return
+	end
+	if autoBossEnabled or xmasAutoBossEnabled or xmasClaimingChest then
+		return
+	end
+
+	local now = os.clock()
+	local char = lp.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum or hum.Health <= 0 then
+		return
+	end
+
+	pcall(function()
+		local row = findPushupsMoveRow()
+		local actionState, btn = getPushupsRowActionState(row)
+
+		if actionState == "equip" and btn and (now - lastPushupsUiClickClock) >= 0.45 then
+			lastPushupsUiClickClock = now
+			fireGuiButtonReliable(btn)
+		end
+
+		if equipPushupsToolFromBackpack() or actionState == "unequip" then
+			pushupsNeedsEquip = false
+		end
+	end)
+end
+
+local function forceEquipPushupsAfterChest()
+	if not alwaysEquipPushupsEnabled or scriptDestroyed then
+		return
+	end
+	pushupsNeedsEquip = true
+	pcall(function()
+		local char = lp.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not char or not hum or hum.Health <= 0 then return end
+
+		local row = findPushupsMoveRow()
+		local actionState, btn = getPushupsRowActionState(row)
+		if actionState == "equip" and btn then
+			lastPushupsUiClickClock = os.clock()
+			fireGuiButtonReliable(btn)
+		end
+
+		task.delay(0.15, function()
+			if not scriptDestroyed and alwaysEquipPushupsEnabled then
+				if equipPushupsToolFromBackpack() or isPushupsHeldByCharacter() then
+					pushupsNeedsEquip = false
+				end
+			end
+		end)
+	end)
+end
+
+local function disconnectPushupsWatchers()
+	if pushupsCharConn then
+		pushupsCharConn:Disconnect()
+		pushupsCharConn = nil
+	end
+	if pushupsMovesConn then
+		pushupsMovesConn:Disconnect()
+		pushupsMovesConn = nil
+	end
+end
+
+local function attachPushupsWatchers()
+	disconnectPushupsWatchers()
+	if not alwaysEquipPushupsEnabled or scriptDestroyed then return end
+
+	local char = lp.Character
+	if char then
+		pushupsCharConn = trackConnection(char.ChildAdded:Connect(function(child)
+			if not alwaysEquipPushupsEnabled or scriptDestroyed then return end
+			if child:IsA("Tool") and child.Name ~= "Pushups" then
+				pushupsNeedsEquip = true
+				task.defer(function()
+					if not scriptDestroyed and alwaysEquipPushupsEnabled and pushupsNeedsEquip then
+						equipPushupsOnceWhenNeeded()
+					end
+				end)
+			elseif child:IsA("Tool") and child.Name == "Pushups" then
+				pushupsNeedsEquip = false
+			end
+		end))
+	end
+
+	local pg = lp:FindFirstChild("PlayerGui")
+	local gameGui = pg and pg:FindFirstChild("gameGui")
+	local movesMenu = gameGui and gameGui:FindFirstChild("movesNewMenu")
+	if movesMenu then
+		pushupsMovesConn = trackConnection(movesMenu.DescendantAdded:Connect(function(desc)
+			if not alwaysEquipPushupsEnabled or scriptDestroyed then return end
+			if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+				local lowerTxt = string.lower(tostring(desc.Text or ""))
+				if string.find(lowerTxt, "unequip", 1, true) then
+					local row = findPushupsMoveRow()
+					if row and desc:IsDescendantOf(row) then
+						pushupsNeedsEquip = false
+					end
+				end
+			end
+		end))
+	end
+end
+
+local function claimChestAtTarget(chestObj, shouldEquipPushupsAfter)
 	if scriptDestroyed or not chestObj or not chestObj.Parent then return end
 	if chestNoClipEnabled then
 		applyNoCollisionToChests()
@@ -1376,6 +1650,11 @@ local function claimChestAtTarget(chestObj)
 			end
 		end)
 		task.wait(0.25)
+	end
+
+	if shouldEquipPushupsAfter and alwaysEquipPushupsEnabled and not scriptDestroyed then
+		xmasClaimingChest = false
+		forceEquipPushupsAfterChest()
 	end
 end
 
@@ -1594,6 +1873,24 @@ trackConnection(lp.CharacterAdded:Connect(function(newChar)
 	if scriptDestroyed then return end
 	table.clear(expandedPunchParts)
 
+	if alwaysEquipPushupsEnabled then
+		pushupsNeedsEquip = true
+		local hum = newChar:WaitForChild("Humanoid", 5)
+		if hum then
+			trackConnection(hum.Died:Connect(function()
+				if alwaysEquipPushupsEnabled and not scriptDestroyed then
+					pushupsNeedsEquip = true
+				end
+			end))
+		end
+		task.delay(0.35, function()
+			if not scriptDestroyed and alwaysEquipPushupsEnabled then
+				attachPushupsWatchers()
+				equipPushupsOnceWhenNeeded()
+			end
+		end)
+	end
+
 	if flyEnabled then
 		task.wait(0.25)
 		if scriptDestroyed then return end
@@ -1630,6 +1927,41 @@ repRebirthTab:AddSwitch("Auto Rebirth (Silent)", function(state)
 			end
 			updateRepRebirthStatus()
 		end))
+	end
+end)
+
+repRebirthTab:AddSwitch("Always Equip Pushups", function(state)
+	if scriptDestroyed then return end
+	alwaysEquipPushupsEnabled = state
+	updateRepRebirthStatus()
+
+	if state then
+		pushupsNeedsEquip = true
+		attachPushupsWatchers()
+		local char = lp.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			trackConnection(hum.Died:Connect(function()
+				if alwaysEquipPushupsEnabled and not scriptDestroyed then
+					pushupsNeedsEquip = true
+				end
+			end))
+		end
+
+		trackThread(task.spawn(function()
+			equipPushupsOnceWhenNeeded()
+			while alwaysEquipPushupsEnabled and not scriptDestroyed do
+				if pushupsNeedsEquip then
+					equipPushupsOnceWhenNeeded()
+				end
+				task.wait(0.25)
+			end
+			disconnectPushupsWatchers()
+			updateRepRebirthStatus()
+		end))
+	else
+		pushupsNeedsEquip = false
+		disconnectPushupsWatchers()
 	end
 end)
 
@@ -1895,17 +2227,35 @@ bossTab:AddSwitch("Auto Boss", function(state)
 end)
 
 -- =====================================================================
--- CONTROLES DE APARTADO: CHRISTMAS BOSS (SELECTOR + AUTO CLAIM + NOCLIP)
+-- CONTROLES DE APARTADO: CHRISTMAS BOSS (2 SELECTORES + AUTO CLAIM + NOCLIP)
 -- =====================================================================
 local xmasDropdown = xmasBossTab:AddDropdown("Select Christmas Boss", function(selectedOption)
 	if scriptDestroyed then return end
 	selectedChristmasBoss = tostring(selectedOption or "Auto (Nearest)")
 	activeXmasBossTarget = nil
-	setLabelIfChanged(xmasBossSelectedLabel, "xmasBossSelected", "Selected Boss: " .. selectedChristmasBoss)
+	lastEngagedXmasBossName = nil
+	activeBossSlot = 1
+	pendingSecondBossClock = 0
+	refreshSelectedBossesLabel()
 end)
 
 for _, optName in ipairs(christmasBossOptions) do
 	xmasDropdown:Add(optName)
+end
+
+local xmasSecondDropdown = xmasBossTab:AddDropdown("Select Second Christmas Boss", function(selectedOption)
+	if scriptDestroyed then return end
+	selectedSecondChristmasBoss = tostring(selectedOption or "None")
+	pendingSecondBossClock = 0
+	if activeBossSlot == 2 and selectedSecondChristmasBoss == "None" then
+		activeBossSlot = 1
+		activeXmasBossTarget = nil
+	end
+	refreshSelectedBossesLabel()
+end)
+
+for _, optName in ipairs(secondChristmasBossOptions) do
+	xmasSecondDropdown:Add(optName)
 end
 
 xmasBossTab:AddSwitch("NoClip Boss Chests", function(state)
@@ -1934,6 +2284,8 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 
 	xmasClaimingChest = false
 	lastEngagedXmasBossName = nil
+	activeBossSlot = 1
+	pendingSecondBossClock = 0
 
 	if not state or scriptDestroyed then
 		activeXmasBossTarget = nil
@@ -1953,10 +2305,9 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 
 	xmasBossTpConnection = trackConnection(runService.Heartbeat:Connect(function()
 		if not xmasAutoBossEnabled or xmasClaimingChest or scriptDestroyed then return end
-		if not activeXmasBossTarget or not matchesSelectedChristmasBoss(activeXmasBossTarget) then
-			activeXmasBossTarget = findActiveChristmasBoss()
-		end
-		if activeXmasBossTarget and matchesSelectedChristmasBoss(activeXmasBossTarget) then
+		local bossNow = findActiveChristmasBoss()
+		if bossNow then
+			activeXmasBossTarget = bossNow
 			positionAboveChristmasBoss(activeXmasBossTarget)
 		else
 			activeXmasBossTarget = nil
@@ -1970,28 +2321,61 @@ xmasBossTab:AddSwitch("Christmas Auto Boss", function(state)
 				continue
 			end
 
-			local xBoss = findActiveChristmasBoss()
+			local xBoss, slotUsed, switchWaitRemaining = findActiveChristmasBoss()
 			if xBoss then
 				activeXmasBossTarget = xBoss
 				lastEngagedXmasBossName = xBoss.Name
 				local _, _, hpText = readBossHP(xBoss)
 				setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: " .. hpText)
-				setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: " .. xBoss.Name .. " | Above")
+				setLabelIfChanged(
+					xmasBossStatusLabel,
+					"xmasBossStatus",
+					"Christmas Boss #" .. tostring(slotUsed) .. ": " .. xBoss.Name .. " | Above"
+				)
 				equipPunchIfNeeded()
 				executePunch()
 			else
 				activeXmasBossTarget = nil
-				if xmasAutoClaimChestEnabled and lastEngagedXmasBossName then
+				if lastEngagedXmasBossName then
 					xmasClaimingChest = true
-					local chestObj = findChristmasChestTarget(lastEngagedXmasBossName)
-					if chestObj then
-						setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Claiming Chest: " .. chestObj.Name)
-						claimChestAtTarget(chestObj)
-					end
+					local engagedBossName = lastEngagedXmasBossName
 					lastEngagedXmasBossName = nil
+
+					if xmasAutoClaimChestEnabled then
+						local chestObj = findChristmasChestTarget(engagedBossName)
+						if chestObj then
+							setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Claiming Chest: " .. chestObj.Name)
+							claimChestAtTarget(chestObj, true)
+						elseif alwaysEquipPushupsEnabled then
+							forceEquipPushupsAfterChest()
+						end
+					elseif alwaysEquipPushupsEnabled then
+						forceEquipPushupsAfterChest()
+					end
+
+					-- Si terminó el boss 1 y hay boss 2 configurado, arma la espera de 3s; si no, vuelve al 1
+					if activeBossSlot == 1 and selectedSecondChristmasBoss ~= "None" then
+						pendingSecondBossClock = os.clock() + secondBossSwitchDelay
+					else
+						activeBossSlot = 1
+						pendingSecondBossClock = 0
+					end
+
 					xmasClaimingChest = false
+				elseif switchWaitRemaining and switchWaitRemaining > 0 then
+					setLabelIfChanged(
+						xmasBossStatusLabel,
+						"xmasBossStatus",
+						string.format("Switching to 2nd Boss in %.1fs...", switchWaitRemaining)
+					)
+					setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: -- / --")
 				else
-					setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: Waiting (" .. selectedChristmasBoss .. ")...")
+					activeBossSlot = 1
+					local waitLabel = selectedChristmasBoss
+					if selectedSecondChristmasBoss ~= "None" then
+						waitLabel = waitLabel .. " -> " .. selectedSecondChristmasBoss
+					end
+					setLabelIfChanged(xmasBossStatusLabel, "xmasBossStatus", "Christmas Boss: Waiting (" .. waitLabel .. ")...")
 					setLabelIfChanged(xmasBossHpLabel, "xmasBossHp", "HP: -- / --")
 				end
 			end
@@ -2038,9 +2422,11 @@ local hubKeywords = {
 	"festive trait",
 	"candy cane shop reset",
 	"select christmas boss",
+	"select second christmas boss",
 	"noclip boss chests",
 	"auto claim boss chest",
 	"fast farm & rebirth",
+	"always equip pushups",
 	"fly speed controller",
 	"reps/s controller",
 	"close script",
@@ -2144,6 +2530,9 @@ local function closeScriptCompletely()
 	pendingRestockBuyWindow = false
 	autoRebirthEnabled = false
 	fastRepEnabled = false
+	alwaysEquipPushupsEnabled = false
+	pushupsNeedsEquip = false
+	disconnectPushupsWatchers()
 	autoRejoinEnabled = false
 	antiRecoveryEnabled = false
 	flyEnabled = false
